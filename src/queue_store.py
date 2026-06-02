@@ -10,6 +10,7 @@ from . import config
 
 FIELDS = [
     "id",
+    "source",
     "image_path",
     "merchant_raw",
     "merchant_matched",

@@ -1,0 +1,164 @@
+"""Pull receipt emails over IMAP and turn them into queued rebate rows.
+
+Designed for a dedicated mailbox where every message is a receipt:
+  - image attachment (photo / screenshot) -> saved to inbox/, parsed via vision
+  - receipt in the body                    -> rendered to a PDF proof, body parsed as text
+
+Marks each processed message as \\Seen so it isn't picked up again.
+"""
+from __future__ import annotations
+
+import email
+import imaplib
+import re
+from datetime import datetime
+from email.header import decode_header, make_header
+from email.message import Message
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+from . import config, pipeline
+from .parse_receipt import parse_image, parse_text
+
+IMAGE_MIME_PREFIX = "image/"
+
+
+def _decode(value: str | None) -> str:
+    if not value:
+        return ""
+    return str(make_header(decode_header(value)))
+
+
+def _safe_slug(text: str, default: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-")
+    return slug[:60] or default
+
+
+def _html_to_pdf(html: str, out_path: Path) -> None:
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.set_content(html, wait_until="networkidle")
+        page.pdf(path=str(out_path), format="A4", print_background=True)
+        browser.close()
+
+
+def _body_parts(msg: Message) -> tuple[str, str]:
+    """Return (html, plain) bodies, preferring the richest available."""
+    html, plain = "", ""
+    for part in msg.walk():
+        if part.get_content_maintype() == "multipart":
+            continue
+        if part.get_filename():
+            continue  # attachment, not body
+        ctype = part.get_content_type()
+        try:
+            payload = part.get_payload(decode=True)
+        except Exception:
+            continue
+        if payload is None:
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        text = payload.decode(charset, errors="replace")
+        if ctype == "text/html" and not html:
+            html = text
+        elif ctype == "text/plain" and not plain:
+            plain = text
+    return html, plain
+
+
+def _image_attachments(msg: Message, min_bytes: int) -> list[tuple[str, bytes]]:
+    out: list[tuple[str, bytes]] = []
+    for part in msg.walk():
+        if part.get_content_maintype() == "multipart":
+            continue
+        filename = part.get_filename()
+        ctype = part.get_content_type()
+        is_image = ctype.startswith(IMAGE_MIME_PREFIX) or (
+            filename and Path(filename).suffix.lower() in config.IMAGE_EXTS
+        )
+        if not is_image:
+            continue
+        payload = part.get_payload(decode=True)
+        if not payload or len(payload) < min_bytes:
+            continue  # skip tiny inline logos / signatures
+        ext = Path(filename or "").suffix.lower() or ".jpg"
+        out.append((ext, payload))
+    return out
+
+
+def _process_message(msg: Message) -> list[str]:
+    """Process one email into one or more queue rows. Returns status strings."""
+    config.ensure_dirs()
+    subject = _decode(msg.get("Subject")) or "receipt"
+    sender = _decode(msg.get("From"))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    slug = _safe_slug(subject, "receipt")
+    source = f"email:{subject}".strip()
+    min_bytes = int(config.env("IMAP_MIN_IMAGE_BYTES", "20000"))
+
+    results: list[str] = []
+    images = _image_attachments(msg, min_bytes)
+
+    if images:
+        for i, (ext, data) in enumerate(images):
+            proof = config.INBOX_DIR / f"{stamp}-{slug}-{i}{ext}"
+            proof.write_bytes(data)
+            parsed = parse_image(proof)
+            row = pipeline.enqueue(proof, parsed, source)
+            results.append(f"{row['merchant_matched'] or row['merchant_raw']} (image) -> {row['status']}")
+    else:
+        html, plain = _body_parts(msg)
+        proof = config.INBOX_DIR / f"{stamp}-{slug}.pdf"
+        if html:
+            _html_to_pdf(html, proof)
+            parsed = parse_text(html)
+        elif plain:
+            _html_to_pdf(f"<pre>{plain}</pre>", proof)
+            parsed = parse_text(plain)
+        else:
+            return [f"no usable image or body in message from {sender!r}"]
+        row = pipeline.enqueue(proof, parsed, source)
+        results.append(f"{row['merchant_matched'] or row['merchant_raw']} (body->pdf) -> {row['status']}")
+    return results
+
+
+def fetch() -> None:
+    host = config.env("IMAP_HOST", "imap.gmail.com")
+    user = config.require_env("IMAP_USER")
+    password = config.require_env("IMAP_PASSWORD")
+    folder = config.env("IMAP_FOLDER", "INBOX")
+    search = config.env("IMAP_SEARCH", "UNSEEN")
+
+    conn = imaplib.IMAP4_SSL(host)
+    try:
+        conn.login(user, password)
+        conn.select(folder)
+        typ, data = conn.search(None, search)
+        if typ != "OK":
+            print(f"IMAP search failed: {typ}")
+            return
+        ids = data[0].split()
+        if not ids:
+            print(f"No matching messages in {folder!r} (search={search!r}).")
+            return
+        print(f"Found {len(ids)} message(s) to process.")
+        for num in ids:
+            typ, msg_data = conn.fetch(num, "(RFC822)")
+            if typ != "OK":
+                print(f"  fetch failed for {num!r}")
+                continue
+            msg = email.message_from_bytes(msg_data[0][1])
+            print(f"\n  Subject: {_decode(msg.get('Subject'))!r}")
+            try:
+                for line in _process_message(msg):
+                    print(f"    {line}")
+                conn.store(num, "+FLAGS", "\\Seen")
+            except Exception as exc:  # noqa: BLE001
+                print(f"    ERROR: {type(exc).__name__}: {exc} (left unread)")
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
