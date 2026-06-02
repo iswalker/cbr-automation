@@ -1,0 +1,15 @@
+# Secrets
+config/.env
+
+# Runtime data & images
+inbox/*
+processed/*
+data/queue.csv
+screenshots/
+!**/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
