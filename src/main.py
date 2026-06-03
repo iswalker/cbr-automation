@@ -82,7 +82,11 @@ def cmd_submit(args) -> None:
             rebate_type=r["rebate_type"],
             image_path=img,
         )
-        ok, msg = submit(data, review=not args.auto)
+        ok, msg = submit(data, review=not args.auto, dry_run=args.dry_run)
+        if args.dry_run:
+            # Verification only: leave status/files untouched.
+            print(f"  {'DRY RUN OK' if ok else 'DRY RUN FAILED'}: {msg}")
+            continue
         if ok:
             dest = config.PROCESSED_DIR / img.name
             shutil.move(str(img), str(dest))
@@ -102,6 +106,7 @@ def main(argv=None) -> int:
     sub.add_parser("review", help="print queued rows").set_defaults(func=cmd_review)
     s = sub.add_parser("submit", help="submit pending rows")
     s.add_argument("--auto", action="store_true", help="do not pause before final submit")
+    s.add_argument("--dry-run", action="store_true", help="fill + screenshot but never submit")
     s.set_defaults(func=cmd_submit)
 
     args = parser.parse_args(argv)

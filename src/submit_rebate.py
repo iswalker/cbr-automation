@@ -1,21 +1,26 @@
 """Drive the Christianbook Rewards rebate form with Playwright.
 
-NOTE ON SELECTORS
------------------
-The portal is behind a login, so the exact DOM could not be inspected while writing
-this. The locators below use Playwright's accessibility-based selectors
-(get_by_label / get_by_role) matched to the visible labels in the screenshots, which
-are resilient to markup changes. The few spots that genuinely need live verification
-are marked `# VERIFY:`. Run once in headed mode and adjust those if a step fails.
+Selectors below were verified against the live, logged-in site (see scripts/ probes):
+  login    : #Email, #Password, button[aria-label='sign in button']
+  step 1   : select#SelectedRebateType (values CashBack / Shopping) + NEXT
+  step 2   : #RetailerName is a typeahead autocomplete (must pick a suggestion so the
+             merchant validates); #OrderNumber, #OrderTotal, #ShippingAmount; the date
+             is set via JS so the datepicker calendar never opens over the NEXT button.
+  step 3   : radio #RebateAttachmentUploadRadio, file input #RebateAttachmentFiles
+             (accepts image/* and application/pdf), then the UPLOAD button submits.
+A Cookiebot consent banner can intercept clicks, so it is dismissed after each load.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from playwright.sync_api import Page, TimeoutError as PWTimeout, sync_playwright
+from playwright.sync_api import Page, sync_playwright
 
 from . import config
+
+COOKIE_ACCEPT = "#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll"
 
 
 @dataclass
@@ -29,59 +34,85 @@ class RebateInput:
     image_path: Path
 
 
-def _login(page: Page) -> None:
-    login_url = config.require_env("CBR_LOGIN_URL") if config.env("CBR_LOGIN_URL") else None
-    user = config.require_env("CBR_USERNAME")
-    pw = config.require_env("CBR_PASSWORD")
-
-    page.goto(config.env("CBR_LOGIN_URL", "https://www.christianbookrewards.com/account/login"))
-    # VERIFY: field labels on the login page.
+def _dismiss_cookies(page: Page) -> None:
     try:
-        page.get_by_label("Email", exact=False).first.fill(user)
-    except PWTimeout:
-        page.get_by_label("Username", exact=False).first.fill(user)
-    page.get_by_label("Password", exact=False).first.fill(pw)
-    page.get_by_role("button", name="Log In", exact=False).first.click()
+        page.locator(COOKIE_ACCEPT).click(timeout=4000)
+    except Exception:
+        pass  # banner not present
+
+
+def _login(page: Page) -> None:
+    page.goto(config.env("CBR_LOGIN_URL", "https://www.christianbookrewards.com/sign-in"),
+              wait_until="networkidle")
+    _dismiss_cookies(page)
+    page.fill("#Email", config.require_env("CBR_USERNAME"))
+    page.fill("#Password", config.require_env("CBR_PASSWORD"))
+    page.locator("button[aria-label='sign in button']").click()
     page.wait_for_load_state("networkidle")
 
 
 def _select_rebate_type(page: Page, rebate_type: str) -> None:
-    page.goto(config.env("CBR_REBATES_URL", "https://www.christianbookrewards.com/rebates/"))
-    # Step 1 is a native <select> dropdown.
-    select = page.get_by_role("combobox").first  # VERIFY: single select on the page
-    select.select_option(label=rebate_type)
+    page.goto(config.env("CBR_REBATES_URL", "https://www.christianbookrewards.com/rebates"),
+              wait_until="networkidle")
+    _dismiss_cookies(page)
+    value = "Shopping" if "Shipping" in rebate_type else "CashBack"
+    page.select_option("#SelectedRebateType", value=value)
+    page.get_by_role("button", name="NEXT").click()
+    page.wait_for_load_state("networkidle")
+    _dismiss_cookies(page)
 
 
 def _fill_order_info(page: Page, data: RebateInput) -> None:
-    # Step 2 form fields, keyed off their visible labels.
-    page.get_by_label("Retailer Name", exact=False).fill(data.merchant)
+    # Retailer is a typeahead autocomplete; the server only accepts a value chosen from
+    # its suggestion list, so type the name and select the first suggestion.
+    page.click("#RetailerName")
+    page.fill("#RetailerName", "")
+    page.type("#RetailerName", data.merchant, delay=60)
+    page.wait_for_selector(".tt-suggestion.tt-selectable", timeout=8000)
+    page.keyboard.press("ArrowDown")
+    page.keyboard.press("Enter")
+
     if data.order_number:
-        page.get_by_label("Order Number", exact=False).fill(data.order_number)
-    page.get_by_label("Purchase Date", exact=False).fill(data.purchase_date)
-    page.get_by_label("Order Subtotal", exact=False).fill(f"{data.amount:.2f}")
+        page.fill("#OrderNumber", data.order_number)
+    page.fill("#OrderTotal", f"{data.amount:.2f}")
     if data.shipping > 0:
-        page.get_by_label("Shipping", exact=False).fill(f"{data.shipping:.2f}")
-    page.get_by_role("button", name="Next", exact=False).click()
+        page.fill("#ShippingAmount", f"{data.shipping:.2f}")
+    # Set the date without focusing the input so the datepicker calendar never opens
+    # (it otherwise overlays and blocks the NEXT button).
+    page.eval_on_selector(
+        "#PurchaseDate",
+        "(el, v) => { el.value = v; el.dispatchEvent(new Event('change', {bubbles:true})); }",
+        data.purchase_date,
+    )
+    page.get_by_role("button", name="NEXT").click()
     page.wait_for_load_state("networkidle")
+    _dismiss_cookies(page)
 
 
 def _attach_proof(page: Page, image_path: Path) -> None:
-    # Step 3: choose the "Upload your proof of purchase" radio, then UPLOAD.
-    page.get_by_role("radio").first.check()  # VERIFY: upload radio is the first one
-    with page.expect_file_chooser() as fc_info:
-        page.get_by_role("button", name="Upload", exact=True).click()
-    fc_info.value.set_files(str(image_path))
+    page.check("#RebateAttachmentUploadRadio")
+    # set_input_files works even though the input is visually hidden.
+    page.set_input_files("#RebateAttachmentFiles", str(image_path))
 
 
-def submit(data: RebateInput, review: bool = True) -> tuple[bool, str]:
+def _click_final_submit(page: Page) -> None:
+    # The orange "SUBMIT" button appears once a file is attached. Use exact match so
+    # we don't accidentally hit the blue "UPLOAD MORE" button.
+    page.get_by_role("button", name="Submit", exact=True).click()
+    page.wait_for_load_state("networkidle")
+
+
+def submit(data: RebateInput, review: bool = True, dry_run: bool = False) -> tuple[bool, str]:
     """Run the full flow. Returns (success, message). Pauses before final submit
-    when review=True (headed mode)."""
+    when review=True (headed mode). When dry_run=True, fills the form and screenshots
+    but never submits (and never prompts) — used to verify selectors safely."""
     headless = (config.env("HEADLESS", "false") or "false").lower() == "true"
     config.SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=headless)
         page = browser.new_page()
+        page.set_default_timeout(20000)
         try:
             _login(page)
             _select_rebate_type(page, data.rebate_type)
@@ -91,6 +122,9 @@ def submit(data: RebateInput, review: bool = True) -> tuple[bool, str]:
             shot = config.SCREENSHOTS_DIR / f"{data.image_path.stem}-prefilled.png"
             page.screenshot(path=str(shot), full_page=True)
 
+            if dry_run:
+                return True, f"dry-run: form filled, not submitted (screenshot: {shot})"
+
             if review:
                 print(f"\n  Browser filled and ready. Screenshot: {shot}")
                 print(f"  Merchant={data.merchant!r} Date={data.purchase_date} "
@@ -99,12 +133,12 @@ def submit(data: RebateInput, review: bool = True) -> tuple[bool, str]:
                 if answer != "y":
                     return False, "skipped by reviewer"
 
-            # VERIFY: final submit button label on the upload step.
-            page.get_by_role("button", name="Submit", exact=False).first.click()
-            page.wait_for_load_state("networkidle")
+            _click_final_submit(page)
             done = config.SCREENSHOTS_DIR / f"{data.image_path.stem}-result.png"
             page.screenshot(path=str(done), full_page=True)
-            return True, f"submitted (result screenshot: {done})"
+            m = re.search(r"claim number[^:]*:\s*([A-Za-z0-9-]+)", page.inner_text("body"), re.I)
+            claim = f"claim {m.group(1)}" if m else "submitted"
+            return True, f"{claim} (screenshot: {done})"
         except Exception as exc:  # noqa: BLE001 - record any failure to the queue
             err = config.SCREENSHOTS_DIR / f"{data.image_path.stem}-error.png"
             try:

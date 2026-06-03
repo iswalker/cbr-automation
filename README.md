@@ -57,18 +57,27 @@ One-time setup for the receipts mailbox:
 ## Usage
 
 ```powershell
-python -m src.main ingest        # parse new inbox/ images -> queue.csv
-python -m src.main fetch-email   # pull unread receipt emails -> queue.csv
-python -m src.main review        # print the queue
-python -m src.main submit        # fill + submit pending rows (pauses before submit)
+python -m src.main ingest          # parse new inbox/ images -> queue.csv
+python -m src.main fetch-email     # pull unread receipt emails -> queue.csv
+python -m src.main review          # print the queue
+python -m src.main submit --dry-run  # fill the live form + screenshot, but DON'T submit
+python -m src.main submit          # fill + submit pending rows (pauses for y/N each)
+python -m src.main submit --auto   # submit with no confirmation pause
 ```
 
 - Rows that match a retailer below `MATCH_THRESHOLD` are marked `needs_review`;
   fix the `merchant_matched` column and set `status` to `pending`, then `submit`.
-- `submit --auto` skips the confirmation pause (only once parsing/selectors are proven).
+- On success the `message` column records the portal's claim number, and the proof
+  file moves to `processed/`. Screenshots of each submission land in `screenshots/`.
+- `--dry-run` is the safe way to re-verify the live flow after any site change: it
+  logs in and fills all three steps, then stops before the final SUBMIT.
 
-## Notes / TODO
-- The portal is login-only, so a few Playwright selectors in
-  `src/submit_rebate.py` (marked `# VERIFY:`) should be confirmed on the first
-  headed run and adjusted if a step fails.
-- Phase 2: email ingestion (IMAP poller dropping attachments into `inbox/`).
+## Notes
+- The Step-2 retailer field is a typeahead that only accepts names from the portal's
+  own list, so the parsed merchant must match one (hence `Retailers.csv`). The portal
+  may render a slightly different label (e.g. "amazon.com" for "Amazon").
+- Selectors in `src/submit_rebate.py` were verified against the live logged-in site.
+  If a step ever breaks, re-run `submit --dry-run` and read the `*-error.png`
+  screenshot to see where it stopped.
+- A dedicated receipts inbox also collects non-receipts (e.g. Google "Security
+  alert" mails); these land as `needs_review` and are never submitted.
