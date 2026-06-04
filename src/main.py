@@ -12,7 +12,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import config, email_ingest, pipeline, queue_store
+from . import config, email_ingest, notify, pipeline, queue_store
 from .parse_receipt import parse_image
 from .submit_rebate import RebateInput, submit
 
@@ -58,20 +58,24 @@ def cmd_review(_args) -> None:
               f"{r['rebate_type']:<22} {r['message']}")
 
 
-def cmd_submit(args) -> None:
+def run_submit(auto: bool, dry_run: bool) -> list[dict]:
+    """Submit all pending rows. Returns a result per row: {merchant, source, status, msg}."""
     config.ensure_dirs()
     pending = queue_store.read_rows({"pending"})
     if not pending:
         print("Nothing pending to submit. (needs_review rows must be fixed to 'pending' first.)")
-        return
+        return []
 
+    results: list[dict] = []
     for r in pending:
+        merchant = r["merchant_matched"] or r["merchant_raw"]
         img = Path(r["image_path"])
         if not img.exists():
             queue_store.update_status(r["id"], "error", "image file missing")
             print(f"  {r['id']}: image missing, skipped")
+            results.append({"merchant": merchant, "source": r.get("source", ""),
+                            "status": "error", "msg": "image file missing"})
             continue
-        merchant = r["merchant_matched"] or r["merchant_raw"]
         print(f"\n=== {merchant} | {r['purchase_date']} | ${r['amount']} ===")
         data = RebateInput(
             merchant=merchant,
@@ -82,24 +86,63 @@ def cmd_submit(args) -> None:
             rebate_type=r["rebate_type"],
             image_path=img,
         )
-        ok, msg = submit(data, review=not args.auto, dry_run=args.dry_run)
-        if args.dry_run:
-            # Verification only: leave status/files untouched.
+        ok, msg = submit(data, review=not auto, dry_run=dry_run)
+        if dry_run:
             print(f"  {'DRY RUN OK' if ok else 'DRY RUN FAILED'}: {msg}")
+            results.append({"merchant": merchant, "source": r.get("source", ""),
+                            "status": "dry-run", "msg": msg})
             continue
         if ok:
             dest = config.PROCESSED_DIR / img.name
             shutil.move(str(img), str(dest))
-            # Archive the source email now that the rebate is filed (done signal).
-            if r.get("email_id"):
-                archived = email_ingest.archive_message(r["email_id"])
-                msg = f"{msg}; email {archived}"
+            if r.get("email_id"):  # archive the source email (the "done" signal)
+                msg = f"{msg}; email {email_ingest.archive_message(r['email_id'])}"
             queue_store.update_status(r["id"], "submitted", msg, submitted=True)
             print(f"  OK: {msg}")
+            status = "submitted"
         else:
             status = "pending" if "skipped" in msg else "error"
             queue_store.update_status(r["id"], status, msg)
             print(f"  {status.upper()}: {msg}")
+        results.append({"merchant": merchant, "source": r.get("source", ""),
+                        "status": status, "msg": msg})
+    return results
+
+
+def cmd_submit(args) -> None:
+    run_submit(auto=args.auto, dry_run=args.dry_run)
+
+
+def cmd_daily(_args) -> None:
+    """Unattended nightly run: fetch new emails, auto-submit confident rows, and email
+    a summary to NOTIFY_EMAIL if anything needs attention."""
+    config.ensure_dirs()
+    start = queue_store.now()
+    troubles: list[str] = []
+
+    print(f"[daily] start {start}")
+    try:
+        email_ingest.fetch()
+    except Exception as exc:  # noqa: BLE001
+        troubles.append(f"fetch-email FAILED: {type(exc).__name__}: {exc}")
+
+    # Rows parsed this run that couldn't be auto-matched to a retailer.
+    for r in queue_store.read_rows({"needs_review"}):
+        if r.get("parsed_at", "") >= start:
+            troubles.append(f"NEEDS REVIEW: {r['merchant_raw']!r} (low match) — {r['source']}")
+
+    for res in run_submit(auto=True, dry_run=False):
+        if res["status"] == "error":
+            troubles.append(f"SUBMIT ERROR: {res['merchant']} — {res['source']}: {res['msg']}")
+
+    if troubles:
+        body = ("The nightly CBR rebate run flagged the following items:\n\n"
+                + "\n".join(f"- {t}" for t in troubles)
+                + "\n\nReview data/queue.csv (and screenshots/) on the automation PC.")
+        print("[daily] notifying:", notify.send_email(
+            f"CBR rebate automation: {len(troubles)} item(s) need attention", body))
+    else:
+        print("[daily] all clear; no notification sent")
 
 
 def main(argv=None) -> int:
@@ -112,6 +155,7 @@ def main(argv=None) -> int:
     s.add_argument("--auto", action="store_true", help="do not pause before final submit")
     s.add_argument("--dry-run", action="store_true", help="fill + screenshot but never submit")
     s.set_defaults(func=cmd_submit)
+    sub.add_parser("daily", help="nightly job: fetch-email + auto-submit + email on troubles").set_defaults(func=cmd_daily)
 
     args = parser.parse_args(argv)
     args.func(args)

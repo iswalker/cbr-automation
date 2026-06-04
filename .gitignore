@@ -6,6 +6,7 @@ inbox/*
 processed/*
 data/queue.csv
 screenshots/
+logs/
 !**/.gitkeep
 
 # Python

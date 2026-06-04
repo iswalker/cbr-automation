@@ -65,7 +65,26 @@ python -m src.main review          # print the queue
 python -m src.main submit --dry-run  # fill the live form + screenshot, but DON'T submit
 python -m src.main submit          # fill + submit pending rows (pauses for y/N each)
 python -m src.main submit --auto   # submit with no confirmation pause
+python -m src.main daily           # nightly: fetch + auto-submit + email on troubles
 ```
+
+## Nightly automation (Windows Task Scheduler)
+`daily` runs the whole pipeline unattended: fetch new emails, auto-submit the
+high-confidence rows (low-confidence merchants stay `needs_review` and are skipped),
+and — if anything errors or needs review — email `NOTIFY_EMAIL` a summary.
+
+- `run_nightly.ps1` is the wrapper the scheduler runs: it forces headless mode and
+  appends output to `logs\nightly-<date>.log`.
+- A scheduled task named **"CBR Rebate Nightly"** runs it daily at 2:00 AM. Re-create
+  or change it with PowerShell, e.g.:
+  ```powershell
+  $action  = New-ScheduledTaskAction -Execute "powershell.exe" -Argument '-NoProfile -ExecutionPolicy Bypass -File "<repo>\run_nightly.ps1"'
+  $trigger = New-ScheduledTaskTrigger -Daily -At 2:00AM
+  $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+  Register-ScheduledTask -TaskName "CBR Rebate Nightly" -Action $action -Trigger $trigger -Settings $settings -Force
+  ```
+- The PC must be on/awake at 2 AM and the user logged on (session may be locked).
+  `-StartWhenAvailable` runs it as soon as possible if a scheduled time was missed.
 
 - Rows that match a retailer below `MATCH_THRESHOLD` are marked `needs_review`;
   fix the `merchant_matched` column and set `status` to `pending`, then `submit`.
