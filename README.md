@@ -17,7 +17,9 @@ then drive a real browser to submit 5% cash-back rebates on
    (`5% Cash Back + Shipping` if shipping > 0, else `5% Cash Back`), fills the form,
    attaches the proof (image or PDF), and **pauses for your approval before Submit**.
 4. Result + status are written back to `data/queue.csv`; the proof moves to
-   `processed/`.
+   `processed/`. On a successful submission, the source email is **archived** (moved
+   out of the inbox into Gmail's All Mail) — read/unread marks that parsing *started*,
+   archiving marks the rebate *done*.
 
 ### How `Amount` is computed
 `Amount` = **out-of-pocket merchandise cost** = grand total actually charged − shipping

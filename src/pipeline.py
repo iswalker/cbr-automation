@@ -8,11 +8,13 @@ from .parse_receipt import ParsedReceipt, rebate_type_for
 from .retailers import match_merchant
 
 
-def enqueue(proof_path: Path, parsed: ParsedReceipt, source: str) -> dict:
+def enqueue(proof_path: Path, parsed: ParsedReceipt, source: str, email_id: str = "") -> dict:
     """Match the merchant, build a queue row, append it, and return it.
 
     `proof_path` is the artifact uploaded to the rebate form (image or PDF).
     `source` records where it came from, e.g. "folder" or "email:<subject>".
+    `email_id` is the source email's Message-ID (blank for folder ingestion); it lets
+    `submit` archive the right message once the rebate is successfully filed.
     """
     threshold = float(config.env("MATCH_THRESHOLD", "80"))
     matched, score = match_merchant(parsed.merchant)
@@ -20,6 +22,7 @@ def enqueue(proof_path: Path, parsed: ParsedReceipt, source: str) -> dict:
     row = {
         "id": queue_store.make_id(matched or parsed.merchant),
         "source": source,
+        "email_id": email_id,
         "image_path": str(proof_path),
         "merchant_raw": parsed.merchant,
         "merchant_matched": matched or "",

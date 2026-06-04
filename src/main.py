@@ -90,6 +90,10 @@ def cmd_submit(args) -> None:
         if ok:
             dest = config.PROCESSED_DIR / img.name
             shutil.move(str(img), str(dest))
+            # Archive the source email now that the rebate is filed (done signal).
+            if r.get("email_id"):
+                archived = email_ingest.archive_message(r["email_id"])
+                msg = f"{msg}; email {archived}"
             queue_store.update_status(r["id"], "submitted", msg, submitted=True)
             print(f"  OK: {msg}")
         else:

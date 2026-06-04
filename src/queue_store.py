@@ -11,6 +11,7 @@ from . import config
 FIELDS = [
     "id",
     "source",
+    "email_id",
     "image_path",
     "merchant_raw",
     "merchant_matched",

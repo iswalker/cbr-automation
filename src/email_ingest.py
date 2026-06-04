@@ -93,6 +93,7 @@ def _process_message(msg: Message) -> list[str]:
     config.ensure_dirs()
     subject = _decode(msg.get("Subject")) or "receipt"
     sender = _decode(msg.get("From"))
+    message_id = (msg.get("Message-ID") or "").strip()
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     slug = _safe_slug(subject, "receipt")
     source = f"email:{subject}".strip()
@@ -106,7 +107,7 @@ def _process_message(msg: Message) -> list[str]:
             proof = config.INBOX_DIR / f"{stamp}-{slug}-{i}{ext}"
             proof.write_bytes(data)
             parsed = parse_image(proof)
-            row = pipeline.enqueue(proof, parsed, source)
+            row = pipeline.enqueue(proof, parsed, source, email_id=message_id)
             results.append(f"{row['merchant_matched'] or row['merchant_raw']} (image) -> {row['status']}")
     else:
         html, plain = _body_parts(msg)
@@ -119,7 +120,7 @@ def _process_message(msg: Message) -> list[str]:
             parsed = parse_text(plain)
         else:
             return [f"no usable image or body in message from {sender!r}"]
-        row = pipeline.enqueue(proof, parsed, source)
+        row = pipeline.enqueue(proof, parsed, source, email_id=message_id)
         results.append(f"{row['merchant_matched'] or row['merchant_raw']} (body->pdf) -> {row['status']}")
     return results
 
@@ -157,6 +158,48 @@ def fetch() -> None:
                 conn.store(num, "+FLAGS", "\\Seen")
             except Exception as exc:  # noqa: BLE001
                 print(f"    ERROR: {type(exc).__name__}: {exc} (left unread)")
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+def _all_mail_folder(conn: imaplib.IMAP4) -> str:
+    """Locate Gmail's All Mail folder by its \\All special-use flag (name can vary)."""
+    typ, lines = conn.list()
+    if typ == "OK":
+        for line in lines:
+            s = line.decode(errors="replace")
+            if "\\All" in s:
+                return s.split(' "/" ')[-1].strip().strip('"')
+    return "[Gmail]/All Mail"
+
+
+def archive_message(message_id: str) -> str:
+    """Archive the email with this Message-ID by MOVE-ing it out of the inbox into
+    All Mail (Gmail's archive). This keeps the message but removes it from the inbox,
+    and — unlike a \\Deleted+EXPUNGE — never risks trashing it. Returns a status
+    string. Safe to call repeatedly (a no-op once archived)."""
+    if not message_id:
+        return "no email_id; nothing to archive"
+    host = config.env("IMAP_HOST", "imap.gmail.com")
+    user = config.require_env("IMAP_USER")
+    password = config.require_env("IMAP_PASSWORD")
+    folder = config.env("IMAP_FOLDER", "INBOX")
+
+    conn = imaplib.IMAP4_SSL(host)
+    try:
+        conn.login(user, password)
+        all_mail = _all_mail_folder(conn)
+        conn.select(folder)
+        typ, data = conn.uid("SEARCH", None, "HEADER", "Message-ID", f'"{message_id}"')
+        uids = data[0].split() if typ == "OK" else []
+        if not uids:
+            return f"not in {folder} (already archived?)"
+        for uid in uids:
+            conn.uid("MOVE", uid, f'"{all_mail}"')
+        return f"archived ({len(uids)} msg)"
     finally:
         try:
             conn.logout()
