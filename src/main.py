@@ -12,7 +12,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import config, email_ingest, notify, pipeline, queue_store
+from . import config, email_ingest, notify, pipeline, queue_store, sheet
 from .parse_receipt import parse_image
 from .submit_rebate import RebateInput, submit
 
@@ -58,10 +58,12 @@ def cmd_review(_args) -> None:
               f"{r['rebate_type']:<22} {r['message']}")
 
 
-def run_submit(auto: bool, dry_run: bool) -> list[dict]:
-    """Submit all pending rows. Returns a result per row: {merchant, source, status, msg}."""
+def run_submit(auto: bool, dry_run: bool, limit: int | None = None) -> list[dict]:
+    """Submit pending rows. Returns a result per row: {merchant, source, status, msg}."""
     config.ensure_dirs()
     pending = queue_store.read_rows({"pending"})
+    if limit is not None:
+        pending = pending[:limit]
     if not pending:
         print("Nothing pending to submit. (needs_review rows must be fixed to 'pending' first.)")
         return []
@@ -97,6 +99,7 @@ def run_submit(auto: bool, dry_run: bool) -> list[dict]:
             shutil.move(str(img), str(dest))
             if r.get("email_id"):  # archive the source email (the "done" signal)
                 msg = f"{msg}; email {email_ingest.archive_message(r['email_id'])}"
+            msg = f"{msg}; {sheet.mark_submission(merchant, r['purchase_date'])}"
             queue_store.update_status(r["id"], "submitted", msg, submitted=True)
             print(f"  OK: {msg}")
             status = "submitted"
@@ -110,7 +113,7 @@ def run_submit(auto: bool, dry_run: bool) -> list[dict]:
 
 
 def cmd_submit(args) -> None:
-    run_submit(auto=args.auto, dry_run=args.dry_run)
+    run_submit(auto=args.auto, dry_run=args.dry_run, limit=args.limit)
 
 
 def cmd_daily(_args) -> None:
@@ -134,6 +137,8 @@ def cmd_daily(_args) -> None:
     for res in run_submit(auto=True, dry_run=False):
         if res["status"] == "error":
             troubles.append(f"SUBMIT ERROR: {res['merchant']} — {res['source']}: {res['msg']}")
+        elif "sheet update FAILED" in res["msg"] or "sheet: " in res["msg"]:
+            troubles.append(f"SHEET NOT UPDATED: {res['merchant']} — {res['msg']}")
 
     if troubles:
         body = ("The nightly CBR rebate run flagged the following items:\n\n"
@@ -154,6 +159,7 @@ def main(argv=None) -> int:
     s = sub.add_parser("submit", help="submit pending rows")
     s.add_argument("--auto", action="store_true", help="do not pause before final submit")
     s.add_argument("--dry-run", action="store_true", help="fill + screenshot but never submit")
+    s.add_argument("--limit", type=int, default=None, help="submit at most N pending rows")
     s.set_defaults(func=cmd_submit)
     sub.add_parser("daily", help="nightly job: fetch-email + auto-submit + email on troubles").set_defaults(func=cmd_daily)
 

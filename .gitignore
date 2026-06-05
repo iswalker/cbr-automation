@@ -1,5 +1,7 @@
 # Secrets
 config/.env
+config/*.json
+config/google-sa.json
 
 # Runtime data & images
 inbox/*

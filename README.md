@@ -68,6 +68,20 @@ python -m src.main submit --auto   # submit with no confirmation pause
 python -m src.main daily           # nightly: fetch + auto-submit + email on troubles
 ```
 
+## Tracking spreadsheet
+On each successful submission, the app marks **"Y"** in your Google tracking sheet at
+the intersection of the **merchant column** (header row 2) and the **purchase-date row**
+(column A). Leave `GOOGLE_SHEET_ID` blank to disable.
+
+One-time setup:
+1. Google Cloud Console → create/select a project → enable the **Google Sheets API**.
+2. Create a **Service Account**, add a **JSON key**, download it to `config/google-sa.json`.
+3. **Share the spreadsheet** with the service account's `client_email` as **Editor**.
+4. Set `GOOGLE_SHEET_ID` and `GOOGLE_SHEET_GID` (the `gid=` in the sheet URL) in `.env`.
+
+Sheet updates are non-fatal: a failure is recorded in the queue `message` and flagged
+in the nightly notification, but never blocks a submission.
+
 ## Nightly automation (Windows Task Scheduler)
 `daily` runs the whole pipeline unattended: fetch new emails, auto-submit the
 high-confidence rows (low-confidence merchants stay `needs_review` and are skipped),
