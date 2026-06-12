@@ -108,7 +108,8 @@ def _extract_order_details(page: Page, order_url: str, verbose: bool = False) ->
         print(f"    order URL: {order_url}")
     page.goto(order_url, wait_until="networkidle")
     page.wait_for_timeout(1500)
-    raw = _vision(_screenshot_b64(page), _ORDER_PROMPT)
+    img_b64 = base64.standard_b64encode(page.screenshot(full_page=True)).decode()
+    raw = _vision(img_b64, _ORDER_PROMPT)
     if verbose:
         print(f"    Claude raw: {raw}")
     if raw.startswith("```"):
