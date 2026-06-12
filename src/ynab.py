@@ -1,0 +1,214 @@
+"""Post receipt transactions to YNAB, matching existing payees and accounts."""
+from __future__ import annotations
+
+import base64
+import json
+import mimetypes
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+import anthropic
+from rapidfuzz import fuzz, process
+
+from . import config
+
+YNAB_BASE = "https://api.ynab.com/v1"
+
+# Lower threshold for accounts because hints like "PayPal credit" must match
+# names like "Overflow Online Retail | PayPal".
+_ACCOUNT_THRESHOLD = 45
+_PAYEE_THRESHOLD = 70
+
+YNAB_PROMPT = """\
+You are extracting data from a receipt or order confirmation email for entry into a
+budgeting app. Return ONLY a single JSON object with exactly these keys:
+
+  "merchant":      string  - the store / brand name.
+  "purchase_date": string  - date of purchase as MM/DD/YYYY.
+  "total":         number  - grand total actually charged (plain decimal like 125.34;
+                             no $ or commas).
+  "line_items":    array   - list of concise product name strings only
+                             (e.g. "Para 2", "IS-BORR", "Bowel Mover").
+                             Omit prices, quantities, and discount details.
+
+Rules:
+- total is the amount after any member/coupon discounts, before considering shipping
+  (include shipping in total if charged).
+- Numbers must be plain decimals. No currency symbols or commas.
+"""
+
+
+@dataclass
+class YnabReceipt:
+    merchant: str
+    purchase_date: str  # MM/DD/YYYY
+    total: float
+    line_items: list[str]
+
+
+_UUID_RE = __import__("re").compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", __import__("re").IGNORECASE
+)
+
+
+def _budget_id() -> str:
+    """Resolve YNAB_BUDGET_ID to a UUID.
+
+    Accepts a literal UUID, "last-used", or a budget name (resolved via GET /budgets).
+    """
+    raw = config.env("YNAB_BUDGET_ID", "last-used") or "last-used"
+    if raw == "last-used" or _UUID_RE.match(raw):
+        return raw
+    # Treat the value as a budget name and resolve it.
+    api_key = config.require_env("YNAB_API_KEY")
+    req = urllib.request.Request(
+        YNAB_BASE + "/budgets",
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    try:
+        with urllib.request.urlopen(req) as resp:
+            budgets = json.loads(resp.read())["data"]["budgets"]
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"YNAB GET /budgets → {exc.code}: {exc.read().decode()}") from exc
+    for b in budgets:
+        if b["name"].strip().lower() == raw.strip().lower():
+            return b["id"]
+    available = ", ".join(b["name"] for b in budgets)
+    raise RuntimeError(f"No YNAB budget named {raw!r}. Available: {available}")
+
+
+def _api(method: str, path: str, body: dict | None = None) -> dict:
+    api_key = config.require_env("YNAB_API_KEY")
+    req = urllib.request.Request(
+        YNAB_BASE + path,
+        data=json.dumps(body).encode() if body else None,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"YNAB {method} {path} → {exc.code}: {exc.read().decode()}"
+        ) from exc
+
+
+def _active_accounts() -> list[dict]:
+    return [
+        a
+        for a in _api("GET", f"/budgets/{_budget_id()}/accounts")["data"]["accounts"]
+        if not a.get("deleted") and not a.get("closed")
+    ]
+
+
+def _active_payees() -> list[dict]:
+    return [
+        p
+        for p in _api("GET", f"/budgets/{_budget_id()}/payees")["data"]["payees"]
+        if not p.get("deleted")
+    ]
+
+
+def _fuzzy_pick(query: str, items: list[dict], threshold: int) -> dict | None:
+    names = [x["name"] for x in items]
+    hit = process.extractOne(query, names, scorer=fuzz.WRatio)
+    if hit and hit[1] >= threshold:
+        return items[names.index(hit[0])]
+    return None
+
+
+def _parse_ynab_content(content: list[dict]) -> YnabReceipt:
+    model = config.env("OCR_MODEL", "claude-haiku-4-5")
+    client = anthropic.Anthropic()
+    msg = client.messages.create(
+        model=model,
+        max_tokens=1024,
+        messages=[{"role": "user", "content": content}],
+    )
+    raw = "".join(b.text for b in msg.content if b.type == "text").strip()
+    if raw.startswith("```"):
+        raw = raw.split("```", 2)[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    start, end = raw.find("{"), raw.rfind("}")
+    if start == -1 or end == -1:
+        raise ValueError(f"No JSON in model response: {raw!r}")
+    obj = json.loads(raw[start : end + 1])
+    return YnabReceipt(
+        merchant=str(obj.get("merchant", "")).strip(),
+        purchase_date=str(obj.get("purchase_date", "")).strip(),
+        total=max(0.0, round(float(obj.get("total") or 0), 2)),
+        line_items=[str(x).strip() for x in (obj.get("line_items") or []) if x],
+    )
+
+
+def parse_body(body: str) -> YnabReceipt:
+    """Parse receipt from email HTML or plain text body."""
+    return _parse_ynab_content([
+        {"type": "text", "text": "RECEIPT / ORDER EMAIL CONTENT:\n\n" + body},
+        {"type": "text", "text": YNAB_PROMPT},
+    ])
+
+
+def parse_image(path: Path) -> YnabReceipt:
+    """Parse receipt from an image file."""
+    media_type = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+    data = base64.standard_b64encode(path.read_bytes()).decode("ascii")
+    return _parse_ynab_content([
+        {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}},
+        {"type": "text", "text": YNAB_PROMPT},
+    ])
+
+
+def _to_ynab_date(purchase_date: str) -> str:
+    try:
+        return datetime.strptime(purchase_date, "%m/%d/%Y").strftime("%Y-%m-%d")
+    except ValueError:
+        return datetime.today().strftime("%Y-%m-%d")
+
+
+def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
+    """Resolve account + payee from YNAB, create the transaction, return status string."""
+    accounts = _active_accounts()
+    payees = _active_payees()
+
+    account = _fuzzy_pick(routing_hint, accounts, _ACCOUNT_THRESHOLD)
+    if not account:
+        available = ", ".join(a["name"] for a in accounts[:10])
+        raise RuntimeError(
+            f"No YNAB account matched {routing_hint!r}. "
+            f"Available accounts: {available}"
+        )
+
+    payee = _fuzzy_pick(receipt.merchant, payees, _PAYEE_THRESHOLD)
+    payee_id: str | None = payee["id"] if payee else None
+    payee_display: str = payee["name"] if payee else receipt.merchant
+
+    memo = " | ".join(receipt.line_items) if receipt.line_items else ""
+    txn: dict = {
+        "account_id": account["id"],
+        "date": _to_ynab_date(receipt.purchase_date),
+        "amount": -int(round(receipt.total * 1000)),  # outflow = negative milliunits
+        "cleared": "uncleared",
+        "approved": False,
+        "memo": memo,
+    }
+    if payee_id:
+        txn["payee_id"] = payee_id
+    else:
+        txn["payee_name"] = receipt.merchant
+
+    resp = _api("POST", f"/budgets/{_budget_id()}/transactions", {"transaction": txn})
+    txn_id = resp["data"]["transaction"]["id"]
+
+    return (
+        f"YNAB → {account['name']!r}: {payee_display} "
+        f"${receipt.total:.2f} [{memo}] (txn {txn_id})"
+    )
