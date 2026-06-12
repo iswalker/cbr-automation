@@ -23,6 +23,8 @@ from .parse_receipt import parse_image, parse_text
 
 IMAGE_MIME_PREFIX = "image/"
 
+_ROUTE_RE = re.compile(r"^route\s+to\s+(.+)", re.IGNORECASE)
+
 
 def _decode(value: str | None) -> str:
     if not value:
@@ -88,8 +90,23 @@ def _image_attachments(msg: Message, min_bytes: int) -> list[tuple[str, bytes]]:
     return out
 
 
+def _extract_routing(plain: str) -> tuple[str | None, str]:
+    """Return (routing_hint, plain_remainder) if the first non-empty line is
+    'Route to <hint>'; otherwise (None, original_text)."""
+    lines = plain.splitlines()
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m = _ROUTE_RE.match(stripped)
+        if m:
+            return m.group(1).strip(), "\n".join(lines[i + 1 :]).strip()
+        break  # first non-empty line doesn't match
+    return None, plain
+
+
 def _process_message(msg: Message) -> list[str]:
-    """Process one email into one or more queue rows. Returns status strings."""
+    """Process one email into one or more queue rows or YNAB transactions."""
     config.ensure_dirs()
     subject = _decode(msg.get("Subject")) or "receipt"
     sender = _decode(msg.get("From"))
@@ -99,9 +116,31 @@ def _process_message(msg: Message) -> list[str]:
     source = f"email:{subject}".strip()
     min_bytes = int(config.env("IMAP_MIN_IMAGE_BYTES", "20000"))
 
-    results: list[str] = []
     images = _image_attachments(msg, min_bytes)
+    html, plain = _body_parts(msg)
+    routing_hint, plain_remainder = _extract_routing(plain)
 
+    if routing_hint is not None:
+        # YNAB path: create a transaction and skip the CBR queue entirely.
+        from . import ynab  # lazy import keeps ynab optional when YNAB_API_KEY absent
+        try:
+            if images:
+                ext, data = images[0]
+                proof = config.INBOX_DIR / f"{stamp}-{slug}-0{ext}"
+                proof.write_bytes(data)
+                receipt = ynab.parse_image(proof)
+            elif html:
+                receipt = ynab.parse_body(html)
+            elif plain_remainder:
+                receipt = ynab.parse_body(plain_remainder)
+            else:
+                return [f"routing instruction found but no receipt content from {sender!r}"]
+            return [ynab.post_transaction(receipt, routing_hint)]
+        except Exception as exc:  # noqa: BLE001
+            return [f"YNAB ERROR: {type(exc).__name__}: {exc}"]
+
+    # CBR path (unchanged).
+    results: list[str] = []
     if images:
         for i, (ext, data) in enumerate(images):
             proof = config.INBOX_DIR / f"{stamp}-{slug}-{i}{ext}"
@@ -110,7 +149,6 @@ def _process_message(msg: Message) -> list[str]:
             row = pipeline.enqueue(proof, parsed, source, email_id=message_id)
             results.append(f"{row['merchant_matched'] or row['merchant_raw']} (image) -> {row['status']}")
     else:
-        html, plain = _body_parts(msg)
         proof = config.INBOX_DIR / f"{stamp}-{slug}.pdf"
         if html:
             _html_to_pdf(html, proof)
