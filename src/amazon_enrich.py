@@ -31,8 +31,8 @@ Rules:
 - price: the item's line price as a positive decimal.
 - rewards_discount: a Rewards Points line item that REDUCES the grand total (shown as a negative
   amount like "-$7.06" in the Order Summary section). Do NOT count future cashback, credit card
-  rewards earned, or "Earns X% back" text — only an explicit deduction in the order total.
-  Set to null if no such deduction appears.
+  rewards earned, "Earns X% back" text, or Subscribe & Save discounts — only an explicit
+  "Rewards Points" deduction in the order total. Set to null if no such deduction appears.
 """
 
 
