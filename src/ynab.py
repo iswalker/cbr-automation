@@ -21,6 +21,8 @@ YNAB_BASE = "https://api.ynab.com/v1"
 # names like "Overflow Online Retail | PayPal".
 _ACCOUNT_THRESHOLD = 45
 _PAYEE_THRESHOLD = 70
+_CREDIT_TYPES = {"creditCard", "lineOfCredit"}
+_CASH_TYPES = {"checking", "savings", "cash", "payPal", "merchantAccount", "investmentAccount", "otherAsset"}
 
 YNAB_PROMPT = """\
 You are extracting data from a receipt or order confirmation email for entry into a
@@ -29,15 +31,20 @@ budgeting app. Return ONLY a single JSON object with exactly these keys:
   "merchant":      string  - the store / brand name.
   "purchase_date": string  - date of purchase as MM/DD/YYYY.
   "total":         number  - grand total actually charged (plain decimal like 125.34;
-                             no $ or commas).
-  "line_items":    array   - list of concise product name strings only
-                             (e.g. "Para 2", "IS-BORR", "Bowel Mover").
-                             Omit prices, quantities, and discount details.
+                             no $ or commas; include shipping if charged).
+  "line_items":    array   - one object per product:
+                             {"name": "short product name", "amount": 45.00}
+                             name is the core product name only — strip quantities,
+                             unit counts, manufacturer/brand suffixes, and footnotes.
+                             E.g. "ViRadChem Binder 120 capsules by CellCore" -> "ViRadChem Binder".
+                             amount is the line price after discounts as a plain
+                             decimal. If individual prices are not visible, split
+                             the total evenly.
 
 Rules:
-- total is the amount after any member/coupon discounts, before considering shipping
-  (include shipping in total if charged).
+- total is the amount after any member/coupon discounts (include shipping if charged).
 - Numbers must be plain decimals. No currency symbols or commas.
+- line_item amounts must sum to total (adjust the last item if needed).
 """
 
 
@@ -46,7 +53,7 @@ class YnabReceipt:
     merchant: str
     purchase_date: str  # MM/DD/YYYY
     total: float
-    line_items: list[str]
+    line_items: list[dict]  # [{"name": str, "amount": float}, ...]
 
 
 _UUID_RE = __import__("re").compile(
@@ -117,7 +124,20 @@ def _active_payees() -> list[dict]:
 
 
 def _fuzzy_pick(query: str, items: list[dict], threshold: int) -> dict | None:
+    if not items:
+        return None
     names = [x["name"] for x in items]
+
+    # Prioritize accounts whose name contains the first word of the routing hint.
+    first_word = query.split()[0] if query.strip() else ""
+    if first_word:
+        focused = [x for x in items if first_word.lower() in x["name"].lower()]
+        if focused:
+            hit = process.extractOne(query, [x["name"] for x in focused], scorer=fuzz.WRatio)
+            if hit and hit[1] >= threshold:
+                return focused[[x["name"] for x in focused].index(hit[0])]
+
+    # Fall back to the full list.
     hit = process.extractOne(query, names, scorer=fuzz.WRatio)
     if hit and hit[1] >= threshold:
         return items[names.index(hit[0])]
@@ -141,11 +161,21 @@ def _parse_ynab_content(content: list[dict]) -> YnabReceipt:
     if start == -1 or end == -1:
         raise ValueError(f"No JSON in model response: {raw!r}")
     obj = json.loads(raw[start : end + 1])
+    raw_items = obj.get("line_items") or []
+    line_items = []
+    for x in raw_items:
+        if isinstance(x, dict):
+            line_items.append({
+                "name": str(x.get("name", "")).strip(),
+                "amount": max(0.0, round(float(x.get("amount") or 0), 2)),
+            })
+        elif x:
+            line_items.append({"name": str(x).strip(), "amount": 0.0})
     return YnabReceipt(
         merchant=str(obj.get("merchant", "")).strip(),
         purchase_date=str(obj.get("purchase_date", "")).strip(),
         total=max(0.0, round(float(obj.get("total") or 0), 2)),
-        line_items=[str(x).strip() for x in (obj.get("line_items") or []) if x],
+        line_items=line_items,
     )
 
 
@@ -174,14 +204,33 @@ def _to_ynab_date(purchase_date: str) -> str:
         return datetime.today().strftime("%Y-%m-%d")
 
 
+def _tier_accounts(accounts: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    """Split accounts into (credit, cash, tracking) tiers."""
+    credit, cash, tracking = [], [], []
+    for a in accounts:
+        if a.get("type") in _CREDIT_TYPES:
+            credit.append(a)
+        elif a.get("on_budget"):
+            cash.append(a)
+        else:
+            tracking.append(a)
+    return credit, cash, tracking
+
+
 def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
     """Resolve account + payee from YNAB, create the transaction, return status string."""
-    accounts = _active_accounts()
+    all_accounts = _active_accounts()
     payees = _active_payees()
 
-    account = _fuzzy_pick(routing_hint, accounts, _ACCOUNT_THRESHOLD)
+    # Always try credit first, then cash, then tracking.
+    credit_accs, cash_accs, tracking_accs = _tier_accounts(all_accounts)
+    account = (
+        _fuzzy_pick(routing_hint, credit_accs, _ACCOUNT_THRESHOLD)
+        or _fuzzy_pick(routing_hint, cash_accs, _ACCOUNT_THRESHOLD)
+        or _fuzzy_pick(routing_hint, tracking_accs, _ACCOUNT_THRESHOLD)
+    )
     if not account:
-        available = ", ".join(a["name"] for a in accounts[:10])
+        available = ", ".join(a["name"] for a in all_accounts[:10])
         raise RuntimeError(
             f"No YNAB account matched {routing_hint!r}. "
             f"Available accounts: {available}"
@@ -191,24 +240,36 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
     payee_id: str | None = payee["id"] if payee else None
     payee_display: str = payee["name"] if payee else receipt.merchant
 
-    memo = " | ".join(receipt.line_items) if receipt.line_items else ""
+    total_millis = -int(round(receipt.total * 1000))  # outflow = negative milliunits
     txn: dict = {
         "account_id": account["id"],
         "date": _to_ynab_date(receipt.purchase_date),
-        "amount": -int(round(receipt.total * 1000)),  # outflow = negative milliunits
+        "amount": total_millis,
         "cleared": "uncleared",
         "approved": False,
-        "memo": memo,
     }
     if payee_id:
         txn["payee_id"] = payee_id
     else:
         txn["payee_name"] = receipt.merchant
 
+    if receipt.line_items:
+        subs = []
+        allocated = 0
+        for i, item in enumerate(receipt.line_items):
+            if i < len(receipt.line_items) - 1:
+                amt = -int(round(item["amount"] * 1000))
+                allocated += amt
+            else:
+                amt = total_millis - allocated  # last item absorbs rounding remainder
+            subs.append({"amount": amt, "memo": item["name"]})
+        txn["subtransactions"] = subs
+
     resp = _api("POST", f"/budgets/{_budget_id()}/transactions", {"transaction": txn})
     txn_id = resp["data"]["transaction"]["id"]
+    item_names = ", ".join(item["name"] for item in receipt.line_items)
 
     return (
-        f"YNAB → {account['name']!r}: {payee_display} "
-        f"${receipt.total:.2f} [{memo}] (txn {txn_id})"
+        f"YNAB -> {account['name']!r}: {payee_display} "
+        f"${receipt.total:.2f} [{item_names}] (txn {txn_id})"
     )
