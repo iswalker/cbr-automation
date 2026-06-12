@@ -12,7 +12,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import config, email_ingest, notify, pipeline, queue_store, sheet
+from . import amazon_enrich, config, email_ingest, notify, pipeline, queue_store, sheet
 from .parse_receipt import parse_image
 from .submit_rebate import RebateInput, submit
 
@@ -116,6 +116,15 @@ def cmd_submit(args) -> None:
     run_submit(auto=args.auto, dry_run=args.dry_run, limit=args.limit)
 
 
+def cmd_enrich(args) -> None:
+    if args.setup:
+        amazon_enrich.setup_login()
+        return
+    lines = amazon_enrich.enrich(limit=args.limit, dry_run=args.dry_run)
+    for line in lines:
+        print(f"  {line}")
+
+
 def cmd_daily(_args) -> None:
     """Unattended nightly run: fetch new emails, auto-submit confident rows, and email
     a summary to NOTIFY_EMAIL if anything needs attention."""
@@ -140,6 +149,15 @@ def cmd_daily(_args) -> None:
         elif "sheet update FAILED" in res["msg"] or "sheet: " in res["msg"]:
             troubles.append(f"SHEET NOT UPDATED: {res['merchant']} — {res['msg']}")
 
+    if config.env("AMAZON_PROFILE_DIR"):
+        try:
+            for line in amazon_enrich.enrich():
+                print(f"  [amazon] {line}")
+                if "ERROR" in line:
+                    troubles.append(f"amazon-enrich: {line}")
+        except Exception as exc:  # noqa: BLE001
+            troubles.append(f"amazon-enrich FAILED: {type(exc).__name__}: {exc}")
+
     if troubles:
         body = ("The nightly CBR rebate run flagged the following items:\n\n"
                 + "\n".join(f"- {t}" for t in troubles)
@@ -162,6 +180,11 @@ def main(argv=None) -> int:
     s.add_argument("--limit", type=int, default=None, help="submit at most N pending rows")
     s.set_defaults(func=cmd_submit)
     sub.add_parser("daily", help="nightly job: fetch-email + auto-submit + email on troubles").set_defaults(func=cmd_daily)
+    s = sub.add_parser("enrich", help="enrich Amazon YNAB transactions with order line items")
+    s.add_argument("--limit", type=int, default=None, help="process at most N transactions")
+    s.add_argument("--dry-run", action="store_true", help="fetch details but do not update YNAB")
+    s.add_argument("--setup", action="store_true", help="open browser to log in to Amazon")
+    s.set_defaults(func=cmd_enrich)
 
     args = parser.parse_args(argv)
     args.func(args)

@@ -1,0 +1,267 @@
+"""Enrich unenriched Amazon YNAB transactions with order line items from Amazon."""
+from __future__ import annotations
+
+import base64
+import json
+
+import anthropic
+from playwright.sync_api import Page, sync_playwright
+
+from . import config
+from . import ynab as _ynab
+
+AMAZON_TRANSACTIONS_URL = "https://www.amazon.com/cpe/yourpayments/transactions"
+
+_FIND_TXN_PROMPT = (
+    "This is the Amazon Payments transactions page. "
+    "Find the transaction row for exactly {amount_str} and return ONLY the full href URL "
+    "of the link to the order receipt (the URL will contain 'orderID' or '/order-details/'). "
+    "Return ONLY the URL string, nothing else. If not found, return null."
+)
+
+_ORDER_PROMPT = """\
+This is an Amazon order details page. Return ONLY a JSON object:
+{
+  "items": [{"name": "short name", "price": 89.99}],
+  "rewards_discount": 7.06
+}
+Rules:
+- name: core product name, 3-5 words max — strip specs, dimensions, sold-by info.
+  E.g. "SwitchBot 2025 Automatic Curtain Opener 3 Rod-Bluetooth Remote..." -> "SwitchBot Curtain Opener".
+- price: the item's line price as a positive decimal.
+- rewards_discount: a Rewards Points line item that REDUCES the grand total (shown as a negative
+  amount like "-$7.06" in the Order Summary section). Do NOT count future cashback, credit card
+  rewards earned, or "Earns X% back" text — only an explicit deduction in the order total.
+  Set to null if no such deduction appears.
+"""
+
+
+def _screenshot_b64(page: Page) -> str:
+    return base64.standard_b64encode(page.screenshot()).decode()
+
+
+def _vision(img_b64: str, prompt: str) -> str:
+    client = anthropic.Anthropic()
+    model = config.env("OCR_MODEL", "claude-haiku-4-5")
+    msg = client.messages.create(
+        model=model,
+        max_tokens=1024,
+        messages=[{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_b64}},
+            {"type": "text", "text": prompt},
+        ]}],
+    )
+    return "".join(b.text for b in msg.content if b.type == "text").strip()
+
+
+def _find_order_url(page: Page, amount_dollars: float) -> str | None:
+    """Navigate to Amazon transactions and return the order URL matching the amount."""
+    page.goto(AMAZON_TRANSACTIONS_URL, wait_until="networkidle")
+    page.wait_for_timeout(2000)
+
+    if "ap/signin" in page.url or "ap/cvf" in page.url:
+        raise RuntimeError(
+            "Amazon session expired. Set AMAZON_HEADLESS=false and re-run "
+            "`python -m src.main enrich --setup` to log in again."
+        )
+
+    amount_str = f"${amount_dollars:.2f}"
+
+    # DOM approach: walk text nodes to find the amount, then search upward for an order link.
+    url: str | None = page.evaluate("""
+        (amountStr) => {
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            let node;
+            while ((node = walker.nextNode())) {
+                if (node.textContent.trim() === amountStr || node.textContent.includes(amountStr)) {
+                    let el = node.parentElement;
+                    for (let i = 0; i < 12; i++) {
+                        if (!el) break;
+                        const links = el.querySelectorAll(
+                            'a[href*="orderID"], a[href*="order-details"], a[href*="/gp/css/summary"]'
+                        );
+                        if (links.length) return links[0].href;
+                        el = el.parentElement;
+                    }
+                }
+            }
+            return null;
+        }
+    """, amount_str)
+
+    if url:
+        return url
+
+    # Vision fallback.
+    response = _vision(
+        _screenshot_b64(page),
+        _FIND_TXN_PROMPT.format(amount_str=amount_str),
+    )
+    if response and response.lower() not in ("null", "none") and "http" in response:
+        return response.strip()
+    return None
+
+
+def _extract_order_details(page: Page, order_url: str, verbose: bool = False) -> dict:
+    """Navigate to the order page and extract items + rewards discount via Claude vision."""
+    if verbose:
+        print(f"    order URL: {order_url}")
+    page.goto(order_url, wait_until="networkidle")
+    page.wait_for_timeout(1500)
+    raw = _vision(_screenshot_b64(page), _ORDER_PROMPT)
+    if verbose:
+        print(f"    Claude raw: {raw}")
+    if raw.startswith("```"):
+        raw = raw.split("```", 2)[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    start, end = raw.find("{"), raw.rfind("}")
+    if start == -1:
+        raise ValueError(f"No JSON from Claude: {raw!r}")
+    return json.loads(raw[start:end + 1])
+
+
+def _build_subtransactions(items: list[dict], rewards: float, total_millis: int) -> list[dict]:
+    """Build YNAB subtransactions list; last outflow item absorbs rounding remainder."""
+    subs = []
+    allocated = 0
+    for item in items:
+        amt = -int(round(item["price"] * 1000))
+        subs.append({"amount": amt, "memo": item["name"]})
+        allocated += amt
+    if rewards:
+        rewards_millis = int(round(rewards * 1000))  # inflow = positive
+        subs.append({"amount": rewards_millis, "memo": "Rewards Points"})
+        allocated += rewards_millis
+    diff = total_millis - allocated
+    if diff:
+        for i in range(len(subs) - 1, -1, -1):
+            if subs[i]["amount"] < 0:
+                subs[i]["amount"] += diff
+                break
+    return subs
+
+
+def setup_login() -> None:
+    """Open a visible browser window so the user can log in to Amazon."""
+    profile_dir = config.env("AMAZON_PROFILE_DIR", "")
+    if not profile_dir:
+        raise RuntimeError("Set AMAZON_PROFILE_DIR in config/.env before running --setup.")
+    import time
+    print(f"Opening browser with profile: {profile_dir}")
+    print("Sign in to Amazon in the browser window. Session will be saved automatically.")
+    with sync_playwright() as pw:
+        ctx = pw.chromium.launch_persistent_context(
+            user_data_dir=profile_dir,
+            headless=False,
+        )
+        page = ctx.new_page()
+        page.goto("https://www.amazon.com/ap/signin")
+        # Poll until no longer on the sign-in page.
+        for _ in range(150):  # up to 5 min
+            time.sleep(2)
+            try:
+                url = page.url
+            except Exception:
+                break
+            if "ap/signin" not in url and "ap/cvf" not in url:
+                print(f"Signed in — session saved. (redirected to {url})")
+                break
+        else:
+            print("Timed out waiting for sign-in. Re-run --setup and try again.")
+        ctx.close()
+
+
+def enrich(limit: int | None = None, dry_run: bool = False) -> list[str]:
+    """Find unenriched Amazon YNAB transactions and populate them from Amazon order pages."""
+    profile_dir = config.env("AMAZON_PROFILE_DIR", "")
+    if not profile_dir:
+        raise RuntimeError(
+            "AMAZON_PROFILE_DIR not set in config/.env. "
+            "Set it to a directory path and run `python -m src.main enrich --setup` once to log in."
+        )
+    headless = config.env("AMAZON_HEADLESS", "true").lower() != "false"
+
+    budget = _ynab._budget_id()
+    all_txns = _ynab._api("GET", f"/budgets/{budget}/transactions")["data"]["transactions"]
+    payees = {p["id"]: p["name"] for p in _ynab._active_payees()}
+
+    unenriched = [
+        t for t in all_txns
+        if "amazon" in (payees.get(t.get("payee_id")) or t.get("payee_name") or "").lower()
+        and not t.get("flag_color")
+        and not t.get("deleted")
+        and t.get("amount", 0) < 0
+    ]
+    # Most-recent first (YNAB returns oldest-first).
+    unenriched.sort(key=lambda t: t.get("date", ""), reverse=True)
+    if limit is not None:
+        unenriched = unenriched[:limit]
+
+    if not unenriched:
+        return ["No unenriched Amazon transactions found."]
+
+    results: list[str] = []
+    with sync_playwright() as pw:
+        ctx = pw.chromium.launch_persistent_context(
+            user_data_dir=profile_dir,
+            headless=headless,
+            args=["--no-sandbox"],
+        )
+        page = ctx.new_page()
+        try:
+            for txn in unenriched:
+                amount_dollars = abs(txn["amount"]) / 1000.0
+                txn_id = txn["id"]
+                try:
+                    order_url = _find_order_url(page, amount_dollars)
+                    if not order_url:
+                        results.append(f"${amount_dollars:.2f}: no matching Amazon order found")
+                        continue
+
+                    details = _extract_order_details(page, order_url, verbose=dry_run)
+                    items = details.get("items") or []
+                    rewards = float(details.get("rewards_discount") or 0)
+
+                    if not items:
+                        results.append(f"${amount_dollars:.2f}: Claude returned no items")
+                        continue
+
+                    total_millis = txn["amount"]
+                    update: dict = {
+                        "account_id": txn["account_id"],
+                        "date": txn["date"],
+                        "amount": total_millis,
+                        "cleared": txn.get("cleared", "uncleared"),
+                        "approved": txn.get("approved", False),
+                        "flag_color": "blue",
+                    }
+                    if txn.get("payee_id"):
+                        update["payee_id"] = txn["payee_id"]
+                    elif txn.get("payee_name"):
+                        update["payee_name"] = txn["payee_name"]
+
+                    if len(items) == 1 and not rewards:
+                        update["memo"] = items[0]["name"]
+                    else:
+                        update["subtransactions"] = _build_subtransactions(items, rewards, total_millis)
+
+                    if not dry_run:
+                        _ynab._api(
+                            "PUT",
+                            f"/budgets/{budget}/transactions/{txn_id}",
+                            {"transaction": update},
+                        )
+
+                    item_summary = " | ".join(i["name"] for i in items)
+                    if rewards:
+                        item_summary += f" | -${rewards:.2f} Rewards"
+                    tag = " [dry-run]" if dry_run else ""
+                    results.append(f"${amount_dollars:.2f} ({txn['date']}): {item_summary}{tag}")
+
+                except Exception as exc:  # noqa: BLE001
+                    results.append(f"${amount_dollars:.2f}: ERROR {type(exc).__name__}: {exc}")
+        finally:
+            ctx.close()
+
+    return results
