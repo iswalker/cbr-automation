@@ -49,8 +49,35 @@ class YnabReceipt:
     line_items: list[str]
 
 
+_UUID_RE = __import__("re").compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", __import__("re").IGNORECASE
+)
+
+
 def _budget_id() -> str:
-    return config.env("YNAB_BUDGET_ID", "last-used") or "last-used"
+    """Resolve YNAB_BUDGET_ID to a UUID.
+
+    Accepts a literal UUID, "last-used", or a budget name (resolved via GET /budgets).
+    """
+    raw = config.env("YNAB_BUDGET_ID", "last-used") or "last-used"
+    if raw == "last-used" or _UUID_RE.match(raw):
+        return raw
+    # Treat the value as a budget name and resolve it.
+    api_key = config.require_env("YNAB_API_KEY")
+    req = urllib.request.Request(
+        YNAB_BASE + "/budgets",
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    try:
+        with urllib.request.urlopen(req) as resp:
+            budgets = json.loads(resp.read())["data"]["budgets"]
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"YNAB GET /budgets → {exc.code}: {exc.read().decode()}") from exc
+    for b in budgets:
+        if b["name"].strip().lower() == raw.strip().lower():
+            return b["id"]
+    available = ", ".join(b["name"] for b in budgets)
+    raise RuntimeError(f"No YNAB budget named {raw!r}. Available: {available}")
 
 
 def _api(method: str, path: str, body: dict | None = None) -> dict:
