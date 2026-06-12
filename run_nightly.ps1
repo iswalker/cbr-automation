@@ -1,5 +1,5 @@
 # Nightly runner for the CBR rebate automation.
-# Invoked by Windows Task Scheduler at 2:00 AM. Runs the browser headless and
+# Invoked by Windows Task Scheduler at 6:00 AM. Runs the browser headless and
 # appends all output to logs\nightly-<date>.log (UTF-8).
 $ErrorActionPreference = "Continue"
 Set-Location -Path $PSScriptRoot

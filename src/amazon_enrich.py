@@ -222,7 +222,7 @@ def enrich(limit: int | None = None, dry_run: bool = False) -> list[str]:
 
                     details = _extract_order_details(page, order_url, verbose=dry_run)
                     items = details.get("items") or []
-                    rewards = float(details.get("rewards_discount") or 0)
+                    rewards = abs(float(details.get("rewards_discount") or 0))
 
                     if not items:
                         results.append(f"${amount_dollars:.2f}: Claude returned no items")
