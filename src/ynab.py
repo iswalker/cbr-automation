@@ -24,22 +24,27 @@ _PAYEE_THRESHOLD = 70
 _CREDIT_TYPES = {"creditCard", "lineOfCredit"}
 _CASH_TYPES = {"checking", "savings", "cash", "payPal", "merchantAccount", "investmentAccount", "otherAsset"}
 
-YNAB_PROMPT = """\
+_LINE_ITEM_RULES = """\
+  "line_items":    array   - one object per DISTINCT product:
+                             {"name": "short product name", "quantity": 1, "amount": 45.00}
+                             name: core product name only — strip SKU codes, quantities,
+                             unit counts, manufacturer/brand suffixes, and footnotes.
+                             E.g. "ViRadChem Binder 120 capsules by CellCore" -> "ViRadChem Binder".
+                             quantity: integer count of this item (merge duplicate lines).
+                             amount: TOTAL line price for all units after discounts.
+                             If individual prices are not visible, split the total evenly.\
+"""
+
+YNAB_PROMPT = f"""\
 You are extracting data from a receipt or order confirmation email for entry into a
 budgeting app. Return ONLY a single JSON object with exactly these keys:
 
   "merchant":      string  - the store / brand name.
-  "purchase_date": string  - date of purchase as MM/DD/YYYY.
+  "purchase_date": string  - date of purchase as MM/DD/YYYY. Read the date carefully —
+                             use the month printed on the receipt, not today's month.
   "total":         number  - grand total actually charged (plain decimal like 125.34;
                              no $ or commas; include shipping if charged).
-  "line_items":    array   - one object per product:
-                             {"name": "short product name", "amount": 45.00}
-                             name is the core product name only — strip quantities,
-                             unit counts, manufacturer/brand suffixes, and footnotes.
-                             E.g. "ViRadChem Binder 120 capsules by CellCore" -> "ViRadChem Binder".
-                             amount is the line price after discounts as a plain
-                             decimal. If individual prices are not visible, split
-                             the total evenly.
+{_LINE_ITEM_RULES}
 
 Rules:
 - total is the amount after any member/coupon discounts (include shipping if charged).
@@ -47,17 +52,15 @@ Rules:
 - line_item amounts must sum to total (adjust the last item if needed).
 """
 
-YNAB_MULTI_PROMPT = """\
+YNAB_MULTI_PROMPT = f"""\
 You are extracting data from an image that may contain one or more physical receipts.
 Return ONLY a JSON array — one object per receipt — each with exactly these keys:
 
   "merchant":      string  - the store / brand name.
-  "purchase_date": string  - date of purchase as MM/DD/YYYY.
+  "purchase_date": string  - date of purchase as MM/DD/YYYY. Read the date carefully —
+                             use the month printed on the receipt, not today's month.
   "total":         number  - grand total charged (plain decimal; no $ or commas).
-  "line_items":    array   - one object per line item:
-                             {"name": "short product name", "amount": 45.00}
-                             Strip SKU codes, quantities, and brand suffixes from names.
-                             amount is the line price after discounts.
+{_LINE_ITEM_RULES}
 
 Rules:
 - If only one receipt is visible, still return a one-element array.
@@ -186,10 +189,11 @@ def _parse_ynab_content(content: list[dict]) -> YnabReceipt:
         if isinstance(x, dict):
             line_items.append({
                 "name": str(x.get("name", "")).strip(),
+                "quantity": max(1, int(x.get("quantity") or 1)),
                 "amount": max(0.0, round(float(x.get("amount") or 0), 2)),
             })
         elif x:
-            line_items.append({"name": str(x).strip(), "amount": 0.0})
+            line_items.append({"name": str(x).strip(), "quantity": 1, "amount": 0.0})
     return YnabReceipt(
         merchant=str(obj.get("merchant", "")).strip(),
         purchase_date=str(obj.get("purchase_date", "")).strip(),
@@ -247,10 +251,11 @@ def parse_image_multi(path: Path) -> list[YnabReceipt]:
             if isinstance(x, dict):
                 line_items.append({
                     "name": str(x.get("name", "")).strip(),
+                    "quantity": max(1, int(x.get("quantity") or 1)),
                     "amount": max(0.0, round(float(x.get("amount") or 0), 2)),
                 })
             elif x:
-                line_items.append({"name": str(x).strip(), "amount": 0.0})
+                line_items.append({"name": str(x).strip(), "quantity": 1, "amount": 0.0})
         receipts.append(YnabReceipt(
             merchant=str(obj.get("merchant", "")).strip(),
             purchase_date=str(obj.get("purchase_date", "")).strip(),
@@ -316,6 +321,10 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
     else:
         txn["payee_name"] = receipt.merchant
 
+    def _item_memo(item: dict) -> str:
+        qty = item.get("quantity", 1)
+        return f"{item['name']} ({qty})" if qty > 1 else item["name"]
+
     if receipt.line_items:
         subs = []
         allocated = 0
@@ -325,7 +334,7 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
                 allocated += amt
             else:
                 amt = total_millis - allocated  # last item absorbs rounding remainder
-            subs.append({"amount": amt, "memo": item["name"]})
+            subs.append({"amount": amt, "memo": _item_memo(item)})
         txn["subtransactions"] = subs
 
     resp = _api("POST", f"/budgets/{_budget_id()}/transactions", {"transaction": txn})
@@ -403,6 +412,24 @@ def enter_receipt(receipt: YnabReceipt) -> str:
     if best is None:
         best = candidates[0]  # fall back to first amount/date match
 
+    def _item_memo(item: dict) -> str:
+        qty = item.get("quantity", 1)
+        return f"{item['name']} ({qty})" if qty > 1 else item["name"]
+
+    payee_display = payee_by_id.get(best.get("payee_id", ""), best.get("payee_name") or receipt.merchant)
+
+    if len(receipt.line_items) == 1:
+        memo = _item_memo(receipt.line_items[0])
+        _api(
+            "PUT",
+            f"/budgets/{budget}/transactions/{best['id']}",
+            {"transaction": {"memo": memo, "flag_color": "blue"}},
+        )
+        return (
+            f"enter_receipt: memo {payee_display!r} ${receipt.total:.2f} on {best['date']} "
+            f"-> {memo!r}"
+        )
+
     # Build subtransactions — last item absorbs rounding.
     subs = []
     allocated = 0
@@ -412,7 +439,7 @@ def enter_receipt(receipt: YnabReceipt) -> str:
             allocated += amt
         else:
             amt = total_millis - allocated
-        subs.append({"amount": amt, "memo": item["name"]})
+        subs.append({"amount": amt, "memo": _item_memo(item)})
 
     _api(
         "PUT",
@@ -420,8 +447,7 @@ def enter_receipt(receipt: YnabReceipt) -> str:
         {"transaction": {"subtransactions": subs, "flag_color": "blue"}},
     )
 
-    payee_display = payee_by_id.get(best.get("payee_id", ""), best.get("payee_name") or receipt.merchant)
-    item_names = ", ".join(item["name"] for item in receipt.line_items)
+    item_names = ", ".join(_item_memo(item) for item in receipt.line_items)
     return (
         f"enter_receipt: split {payee_display!r} ${receipt.total:.2f} on {best['date']} "
         f"into {len(subs)} subtxns [{item_names}]"
