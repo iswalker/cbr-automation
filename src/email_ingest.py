@@ -24,6 +24,7 @@ from .parse_receipt import parse_image, parse_text
 IMAGE_MIME_PREFIX = "image/"
 
 _ROUTE_RE = re.compile(r"^route\s+to\s+(.+)", re.IGNORECASE)
+_ENTER_RECEIPT_RE = re.compile(r"^enter\s+receipt", re.IGNORECASE)
 
 
 def _decode(value: str | None) -> str:
@@ -90,9 +91,14 @@ def _image_attachments(msg: Message, min_bytes: int) -> list[tuple[str, bytes]]:
     return out
 
 
-def _extract_routing(plain: str) -> tuple[str | None, str]:
-    """Return (routing_hint, plain_remainder) if the first non-empty line is
-    'Route to <hint>'; otherwise (None, original_text)."""
+def _extract_directive(plain: str) -> tuple[str, str | None, str]:
+    """Parse the first non-empty line for a known directive.
+
+    Returns (kind, value, remainder) where kind is:
+      'route'         - "Route to <hint>", value is the routing hint
+      'enter_receipt' - "Enter receipt", value is None
+      ''              - no directive, remainder is the full original text
+    """
     lines = plain.splitlines()
     for i, line in enumerate(lines):
         stripped = line.strip()
@@ -100,8 +106,17 @@ def _extract_routing(plain: str) -> tuple[str | None, str]:
             continue
         m = _ROUTE_RE.match(stripped)
         if m:
-            return m.group(1).strip(), "\n".join(lines[i + 1 :]).strip()
-        break  # first non-empty line doesn't match
+            return "route", m.group(1).strip(), "\n".join(lines[i + 1:]).strip()
+        if _ENTER_RECEIPT_RE.match(stripped):
+            return "enter_receipt", None, "\n".join(lines[i + 1:]).strip()
+        break
+    return "", None, plain
+
+
+def _extract_routing(plain: str) -> tuple[str | None, str]:
+    kind, value, remainder = _extract_directive(plain)
+    if kind == "route":
+        return value, remainder
     return None, plain
 
 
@@ -118,10 +133,9 @@ def _process_message(msg: Message) -> list[str]:
 
     images = _image_attachments(msg, min_bytes)
     html, plain = _body_parts(msg)
-    routing_hint, plain_remainder = _extract_routing(plain)
+    directive, directive_value, plain_remainder = _extract_directive(plain)
 
-    if routing_hint is not None:
-        # YNAB path: create a transaction and skip the CBR queue entirely.
+    if directive in ("route", "enter_receipt"):
         from . import ynab  # lazy import keeps ynab optional when YNAB_API_KEY absent
         try:
             if images:
@@ -134,8 +148,11 @@ def _process_message(msg: Message) -> list[str]:
             elif plain_remainder:
                 receipt = ynab.parse_body(plain_remainder)
             else:
-                return [f"routing instruction found but no receipt content from {sender!r}"]
-            return [ynab.post_transaction(receipt, routing_hint)]
+                return [f"directive found but no receipt content from {sender!r}"]
+            if directive == "route":
+                return [ynab.post_transaction(receipt, directive_value)]
+            else:  # enter_receipt
+                return [ynab.enter_receipt(receipt)]
         except Exception as exc:  # noqa: BLE001
             return [f"YNAB ERROR: {type(exc).__name__}: {exc}"]
 

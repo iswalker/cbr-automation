@@ -7,7 +7,7 @@ import mimetypes
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import anthropic
@@ -272,4 +272,94 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
     return (
         f"YNAB -> {account['name']!r}: {payee_display} "
         f"${receipt.total:.2f} [{item_names}] (txn {txn_id})"
+    )
+
+
+def enter_receipt(receipt: YnabReceipt) -> str:
+    """Find an existing YNAB transaction matching this receipt and split it into subtransactions.
+
+    Matches on: date ±4 days, exact amount (milliunits), fuzzy merchant name.
+    Eligible transactions must have no category OR no flag set (i.e. not yet categorised/reviewed).
+    Sets flag_color='blue' on the updated transaction to mark it as processed.
+    """
+    if not receipt.line_items:
+        return f"enter_receipt: no line items parsed from receipt for {receipt.merchant!r}"
+
+    budget = _budget_id()
+    iso_date = _to_ynab_date(receipt.purchase_date)
+    try:
+        center = datetime.strptime(iso_date, "%Y-%m-%d")
+    except ValueError:
+        return f"enter_receipt: bad date {receipt.purchase_date!r}"
+
+    since = (center - timedelta(days=4)).strftime("%Y-%m-%d")
+    total_millis = -int(round(receipt.total * 1000))  # outflow = negative
+
+    # Fetch all transactions in the window (YNAB returns ≥ since_date).
+    txns = _api("GET", f"/budgets/{budget}/transactions?since_date={since}")["data"]["transactions"]
+
+    payees = _active_payees()
+    payee_by_id = {p["id"]: p["name"] for p in payees}
+
+    until = center + timedelta(days=4)
+    candidates = []
+    for t in txns:
+        if t.get("deleted"):
+            continue
+        if t.get("amount") != total_millis:
+            continue
+        try:
+            txn_date = datetime.strptime(t["date"], "%Y-%m-%d")
+        except ValueError:
+            continue
+        if not (center - timedelta(days=4) <= txn_date <= until):
+            continue
+        # Must lack a category OR lack a flag (already-reviewed transactions are excluded).
+        if t.get("category_id") and t.get("flag_color"):
+            continue
+        candidates.append(t)
+
+    if not candidates:
+        return (
+            f"enter_receipt: no YNAB transaction found for {receipt.merchant!r} "
+            f"${receipt.total:.2f} near {iso_date} (±4 days)"
+        )
+
+    # Fuzzy-match merchant against payee names on each candidate.
+    best: dict | None = None
+    best_score = -1
+    for t in candidates:
+        payee_name = payee_by_id.get(t.get("payee_id", ""), t.get("payee_name") or "")
+        if not payee_name:
+            continue
+        score = fuzz.WRatio(receipt.merchant.lower(), payee_name.lower())
+        if score > best_score:
+            best_score = score
+            best = t
+
+    if best is None:
+        best = candidates[0]  # fall back to first amount/date match
+
+    # Build subtransactions — last item absorbs rounding.
+    subs = []
+    allocated = 0
+    for i, item in enumerate(receipt.line_items):
+        if i < len(receipt.line_items) - 1:
+            amt = -int(round(item["amount"] * 1000))
+            allocated += amt
+        else:
+            amt = total_millis - allocated
+        subs.append({"amount": amt, "memo": item["name"]})
+
+    _api(
+        "PUT",
+        f"/budgets/{budget}/transactions/{best['id']}",
+        {"transaction": {"subtransactions": subs, "flag_color": "blue"}},
+    )
+
+    payee_display = payee_by_id.get(best.get("payee_id", ""), best.get("payee_name") or receipt.merchant)
+    item_names = ", ".join(item["name"] for item in receipt.line_items)
+    return (
+        f"enter_receipt: split {payee_display!r} ${receipt.total:.2f} on {best['date']} "
+        f"into {len(subs)} subtxns [{item_names}]"
     )
