@@ -290,7 +290,7 @@ def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[
                 "account_id": account_id,
                 "date": txn["date"],
                 "amount": txn["amount_millis"],
-                "cleared": "uncleared",
+                "cleared": "cleared",
                 "approved": False,
                 "payee_id": acct_match["transfer_payee_id"],
             }
@@ -305,7 +305,7 @@ def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[
                 "account_id": account_id,
                 "date": txn["date"],
                 "amount": txn["amount_millis"],
-                "cleared": "uncleared",
+                "cleared": "cleared",
                 "approved": False,
             }
             if match:
