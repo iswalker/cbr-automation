@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import time
 from datetime import datetime
+from pathlib import Path
 
 from playwright.sync_api import Page, sync_playwright
 
@@ -13,9 +15,19 @@ from . import ynab as _ynab
 
 PAYPAL_ACTIVITIES_URL = "https://www.paypal.com/myaccount/activities"
 
-# Match threshold for fuzzy payee lookup — lower than account matching
-# since payee names like "AMAZON" vs "Amazon.com" need to connect.
-_PAYEE_THRESHOLD = 60
+_PAYEE_THRESHOLD = 75  # minimum WRatio score to accept a payee match
+
+
+def _clean_desc(desc: str) -> str:
+    """Normalize a PayPal merchant description before fuzzy matching.
+
+    Strips store/branch numbers, converts hyphens to spaces, and normalises
+    apostrophe-like characters so "BB`S" matches "BB's".
+    """
+    desc = re.sub(r'\s*#\S+', '', desc)         # strip #5436, #11, etc.
+    desc = re.sub(r'\s+[A-Z]-\w+$', '', desc)   # strip trailing codes like "L-w04"
+    desc = desc.replace('-', ' ').replace('`', "'")
+    return ' '.join(desc.split())
 
 
 def _launch_ctx(pw):
@@ -26,6 +38,7 @@ def _launch_ctx(pw):
             "Run `python -m src.main paypal-setup` to log in."
         )
     headless = config.env("PAYPAL_HEADLESS", config.env("AMAZON_HEADLESS", "true")).lower() != "false"
+    _kill_profile_locks(profile_dir)
     return pw.chromium.launch_persistent_context(
         user_data_dir=profile_dir,
         channel="chrome",
@@ -35,16 +48,66 @@ def _launch_ctx(pw):
     )
 
 
+_LOGIN_PATTERNS = ["signin", "login", "auth", "challenge"]
+
+
+def _kill_profile_locks(profile_dir: str) -> None:
+    """Kill any Chrome processes using this profile and remove stale lock files."""
+    profile_name = Path(profile_dir).name  # e.g. ".cbr-paypal-profile"
+    try:
+        subprocess.run(
+            ["powershell", "-Command",
+             f"Get-WmiObject Win32_Process -Filter \"Name='chrome.exe'\" "
+             f"| Where-Object {{ $_.CommandLine -like '*{profile_name}*' }} "
+             f"| ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"],
+            capture_output=True, timeout=15,
+        )
+    except Exception:
+        pass
+    for lock in ("SingletonLock", "lockfile"):
+        try:
+            (Path(profile_dir) / lock).unlink(missing_ok=True)
+        except OSError:
+            pass
+    time.sleep(2)
+
+
+def _auto_login(page: Page) -> None:
+    """Click through PayPal's email→Next→password→Login flow using Chrome's saved credentials.
+
+    PayPal's login is two steps: email page (click Next) then password page (click Log In).
+    Chrome autofill populates both fields, so we just need to submit each step.
+    Gives up after ~30 s and raises if still on a login page.
+    """
+    for attempt in range(15):
+        url = page.url.lower()
+        if not any(p in url for p in _LOGIN_PATTERNS):
+            return  # past auth
+        try:
+            btn = page.locator("button[type='submit']").first
+            btn.wait_for(state="visible", timeout=4_000)
+            btn.click()
+        except Exception:
+            pass
+        time.sleep(2)
+    raise RuntimeError(
+        "PayPal auto-login failed — still on signin page after 30 s. "
+        "Run `python -m src.main paypal --setup` to log in manually."
+    )
+
+
 def _scrape_transactions(page: Page) -> list[dict]:
     """Return a list of {date, amount_millis, description} dicts from the activities page."""
     page.goto(PAYPAL_ACTIVITIES_URL, wait_until="load", timeout=60_000)
-    time.sleep(6)
+    time.sleep(4)
 
     url = page.url.lower()
-    if "signin" in url or "login" in url or "auth" in url:
-        raise RuntimeError(
-            "PayPal session expired. Run `python -m src.main paypal --setup` to log in again."
-        )
+    if any(p in url for p in _LOGIN_PATTERNS):
+        print("  PayPal session expired — attempting auto-login...")
+        _auto_login(page)
+        # Navigate to activities now that we're logged in.
+        page.goto(PAYPAL_ACTIVITIES_URL, wait_until="load", timeout=60_000)
+        time.sleep(6)
 
     # Parse the rendered page text directly — more reliable than CSS selectors.
     text = page.inner_text("body")
@@ -110,10 +173,15 @@ def _parse_inner_text(text: str) -> list[dict]:
             i += 1
             continue
 
+        # PayPal labels bank/ACH transfers in the detail line: "Transfer via Debit Card" etc.
+        detail_line = lines[i + 2].lower()
+        is_transfer = "transfer" in detail_line
+
         results.append({
             "date": f"{year}-{month:02d}-{day:02d}",
             "amount_millis": int(round(amount_float * 1000)),
             "description": lines[i],
+            "is_transfer": is_transfer,
         })
         i += 3
 
@@ -175,6 +243,7 @@ def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[
     """
     budget = _ynab._budget_id()
     payees = _ynab._active_payees()
+    accounts = _ynab._active_accounts()
     existing_keys = _existing_txn_keys(budget, account_id)
 
     results: list[str] = []
@@ -200,21 +269,49 @@ def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[
         if key in existing_keys:
             continue  # already imported
 
-        # Fuzzy-match description against existing YNAB payees.
-        match = _ynab._fuzzy_pick(txn["description"], payees, _PAYEE_THRESHOLD)
-        payee_display = match["name"] if match else txn["description"]
+        cleaned = _clean_desc(txn["description"])
 
-        new_txn: dict = {
-            "account_id": account_id,
-            "date": txn["date"],
-            "amount": txn["amount_millis"],
-            "cleared": "uncleared",
-            "approved": False,
-        }
-        if match:
-            new_txn["payee_id"] = match["id"]
+        # If PayPal flagged this as a Transfer (e.g. ACH from a bank), match by first word
+        # of the description against YNAB account names, then use that account's transfer payee.
+        acct_match = None
+        if txn.get("is_transfer"):
+            first = cleaned.split()[0].lower() if cleaned else ""
+            if first:
+                candidates = [
+                    a for a in accounts
+                    if a["name"].lower().split()[0] == first and a.get("transfer_payee_id")
+                ]
+                if candidates:
+                    acct_match = candidates[0]  # take first; names are specific enough
+
+        if acct_match:
+            payee_display = f"Transfer : {acct_match['name']}"
+            new_txn: dict = {
+                "account_id": account_id,
+                "date": txn["date"],
+                "amount": txn["amount_millis"],
+                "cleared": "uncleared",
+                "approved": False,
+                "payee_id": acct_match["transfer_payee_id"],
+            }
         else:
-            new_txn["payee_name"] = txn["description"]
+            # Use the first word to avoid location-suffix false positives, but only if
+            # it's long enough to be specific (short words like "WAL" partial-match anything).
+            first_word = cleaned.split()[0] if cleaned else cleaned
+            match_query = first_word if len(first_word) >= 4 else cleaned
+            match = _ynab._fuzzy_pick(match_query, payees, _PAYEE_THRESHOLD)
+            payee_display = match["name"] if match else txn["description"]
+            new_txn = {
+                "account_id": account_id,
+                "date": txn["date"],
+                "amount": txn["amount_millis"],
+                "cleared": "uncleared",
+                "approved": False,
+            }
+            if match:
+                new_txn["payee_id"] = match["id"]
+            else:
+                new_txn["payee_name"] = txn["description"]
 
         if not dry_run:
             _ynab._api(
@@ -239,9 +336,8 @@ def setup_login() -> None:
     profile_dir = config.env("PAYPAL_PROFILE_DIR", "")
     if not profile_dir:
         raise RuntimeError("Set PAYPAL_PROFILE_DIR in config/.env before running --setup.")
-    login_patterns = ["signin", "login", "auth", "challenge"]
     print(f"Opening Chrome with profile: {profile_dir}")
-    print("Log in to PayPal — browser will close automatically once signed in.")
+    _kill_profile_locks(profile_dir)
     with sync_playwright() as pw:
         ctx = pw.chromium.launch_persistent_context(
             user_data_dir=profile_dir,
@@ -254,16 +350,26 @@ def setup_login() -> None:
         page.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
         )
-        page.goto("https://www.paypal.com/signin")
-        for _ in range(150):
-            time.sleep(2)
+        page.goto("https://www.paypal.com/signin", wait_until="load", timeout=30_000)
+        time.sleep(2)
+        if any(p in page.url.lower() for p in _LOGIN_PATTERNS):
+            print("Attempting auto-login with saved credentials...")
             try:
-                url = page.url.lower()
-            except Exception:
-                break
-            if not any(p in url for p in login_patterns):
-                print(f"Signed in — session saved.")
-                break
+                _auto_login(page)
+                print("Signed in — session saved.")
+            except RuntimeError:
+                print("Auto-login failed. Please log in manually in the browser window.")
+                # Fall back to polling for manual login.
+                for _ in range(150):
+                    time.sleep(2)
+                    try:
+                        if not any(p in page.url.lower() for p in _LOGIN_PATTERNS):
+                            print("Signed in — session saved.")
+                            break
+                    except Exception:
+                        break
+                else:
+                    print("Timed out. Re-run --setup if needed.")
         else:
-            print("Timed out. Re-run --setup if needed.")
+            print("Already signed in — session is valid.")
         ctx.close()
