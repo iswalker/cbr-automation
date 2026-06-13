@@ -25,14 +25,16 @@ _CREDIT_TYPES = {"creditCard", "lineOfCredit"}
 _CASH_TYPES = {"checking", "savings", "cash", "payPal", "merchantAccount", "investmentAccount", "otherAsset"}
 
 _LINE_ITEM_RULES = """\
+  "tax":           number  - sales tax amount as a plain decimal (0 if no tax line on receipt).
   "line_items":    array   - one object per DISTINCT product:
                              {"name": "short product name", "quantity": 1, "amount": 45.00}
                              name: core product name only — strip SKU codes, quantities,
                              unit counts, manufacturer/brand suffixes, and footnotes.
                              E.g. "ViRadChem Binder 120 capsules by CellCore" -> "ViRadChem Binder".
                              quantity: integer count of this item (merge duplicate lines).
-                             amount: TOTAL line price for all units after discounts.
-                             If individual prices are not visible, split the total evenly.\
+                             amount: TOTAL line price for all units after discounts (pre-tax).
+                             line_item amounts must sum to (total minus tax).
+                             If individual prices are not visible, split (total minus tax) evenly.\
 """
 
 YNAB_PROMPT = f"""\
@@ -75,7 +77,8 @@ class YnabReceipt:
     merchant: str
     purchase_date: str  # MM/DD/YYYY
     total: float
-    line_items: list[dict]  # [{"name": str, "amount": float}, ...]
+    line_items: list[dict]  # [{"name": str, "quantity": int, "amount": float}, ...]
+    tax: float = 0.0
 
 
 _UUID_RE = __import__("re").compile(
@@ -199,6 +202,7 @@ def _parse_ynab_content(content: list[dict]) -> YnabReceipt:
         purchase_date=str(obj.get("purchase_date", "")).strip(),
         total=max(0.0, round(float(obj.get("total") or 0), 2)),
         line_items=line_items,
+        tax=max(0.0, round(float(obj.get("tax") or 0), 2)),
     )
 
 
@@ -261,6 +265,7 @@ def parse_image_multi(path: Path) -> list[YnabReceipt]:
             purchase_date=str(obj.get("purchase_date", "")).strip(),
             total=max(0.0, round(float(obj.get("total") or 0), 2)),
             line_items=line_items,
+            tax=max(0.0, round(float(obj.get("tax") or 0), 2)),
         ))
     return receipts
 
@@ -326,6 +331,8 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
         return f"{item['name']} ({qty})" if qty > 1 else item["name"]
 
     if receipt.line_items:
+        tax_millis = -int(round(receipt.tax * 1000)) if receipt.tax > 0 else 0
+        subtotal_millis = total_millis - tax_millis
         subs = []
         allocated = 0
         for i, item in enumerate(receipt.line_items):
@@ -333,8 +340,10 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
                 amt = -int(round(item["amount"] * 1000))
                 allocated += amt
             else:
-                amt = total_millis - allocated  # last item absorbs rounding remainder
+                amt = subtotal_millis - allocated  # last item absorbs pre-tax rounding
             subs.append({"amount": amt, "memo": _item_memo(item)})
+        if tax_millis:
+            subs.append({"amount": tax_millis, "memo": "Tax"})
         txn["subtransactions"] = subs
 
     resp = _api("POST", f"/budgets/{_budget_id()}/transactions", {"transaction": txn})
@@ -430,7 +439,9 @@ def enter_receipt(receipt: YnabReceipt) -> str:
             f"-> {memo!r}"
         )
 
-    # Build subtransactions — last item absorbs rounding.
+    # Build subtransactions — last item absorbs pre-tax rounding; tax is its own row.
+    tax_millis = -int(round(receipt.tax * 1000)) if receipt.tax > 0 else 0
+    subtotal_millis = total_millis - tax_millis
     subs = []
     allocated = 0
     for i, item in enumerate(receipt.line_items):
@@ -438,8 +449,10 @@ def enter_receipt(receipt: YnabReceipt) -> str:
             amt = -int(round(item["amount"] * 1000))
             allocated += amt
         else:
-            amt = total_millis - allocated
+            amt = subtotal_millis - allocated  # last item absorbs pre-tax rounding
         subs.append({"amount": amt, "memo": _item_memo(item)})
+    if tax_millis:
+        subs.append({"amount": tax_millis, "memo": "Tax"})
 
     _api(
         "PUT",
@@ -448,6 +461,8 @@ def enter_receipt(receipt: YnabReceipt) -> str:
     )
 
     item_names = ", ".join(_item_memo(item) for item in receipt.line_items)
+    if tax_millis:
+        item_names += f", Tax (${receipt.tax:.2f})"
     return (
         f"enter_receipt: split {payee_display!r} ${receipt.total:.2f} on {best['date']} "
         f"into {len(subs)} subtxns [{item_names}]"
