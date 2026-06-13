@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import time
 from datetime import datetime
+from pathlib import Path
 
 from playwright.sync_api import Page, sync_playwright
 
@@ -11,8 +13,17 @@ from . import config
 from . import ynab as _ynab
 
 EZPASS_URL = "https://acct.ezpassde.com/#/Home/Transaction"
-_LOGIN_PATTERNS = ["login", "signin", "auth"]
 _TRANSPONDER_RE = re.compile(r"Transponder[:\s]+(\S+)")
+
+
+def _is_login_page(page) -> bool:
+    """EZ-Pass keeps the original URL even when showing the login form (Angular SPA),
+    so we detect login state by page content instead of URL."""
+    try:
+        body = page.inner_text("body", timeout=5_000)
+        return "Username *" in body or ("Password *" in body and "Login" in body)
+    except Exception:
+        return False
 # Matches list rows: "DMB / Delaware Memorial Br,  06/09/2026, 12:05:49 PM,  ($4.75),"
 _ROW_RE = re.compile(
     r"^(.+?),\s*(\d{2}/\d{2}/\d{4}),\s*\d{2}:\d{2}:\d{2}\s*(?:AM|PM),\s*(\(\$[\d,.]+\))",
@@ -34,11 +45,32 @@ def _parse_amount(s: str) -> int:
     return -millis if negative else millis
 
 
+def _kill_profile_locks(profile_dir: str) -> None:
+    profile_name = Path(profile_dir).name
+    try:
+        subprocess.run(
+            ["powershell", "-Command",
+             f"Get-WmiObject Win32_Process -Filter \"Name='chrome.exe'\" "
+             f"| Where-Object {{ $_.CommandLine -like '*{profile_name}*' }} "
+             f"| ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"],
+            capture_output=True, timeout=15,
+        )
+    except Exception:
+        pass
+    for lock in ("SingletonLock", "lockfile"):
+        try:
+            (Path(profile_dir) / lock).unlink(missing_ok=True)
+        except OSError:
+            pass
+    time.sleep(2)
+
+
 def _launch_ctx(pw):
     profile_dir = config.env("EZPASS_PROFILE_DIR", "")
     if not profile_dir:
         raise RuntimeError("EZPASS_PROFILE_DIR not set in config/.env.")
     headless = config.env("EZPASS_HEADLESS", config.env("HEADLESS", "false")).lower() != "false"
+    _kill_profile_locks(profile_dir)
     return pw.chromium.launch_persistent_context(
         user_data_dir=profile_dir,
         channel="chrome",
@@ -48,18 +80,37 @@ def _launch_ctx(pw):
     )
 
 
+def _auto_login(page: Page) -> None:
+    """Click through EZ-Pass login using Chrome's saved credentials."""
+    for _ in range(15):
+        if not _is_login_page(page):
+            return
+        try:
+            btn = page.locator("button[type='submit'], button:has-text('Login')").first
+            btn.wait_for(state="visible", timeout=4_000)
+            btn.click()
+        except Exception:
+            pass
+        time.sleep(2)
+    raise RuntimeError(
+        "EZ-Pass auto-login failed — still on signin page. "
+        "Run `python -m src.main ezpass --setup` to log in manually."
+    )
+
+
 def _scrape_transactions(page: Page) -> list[dict]:
     page.goto(EZPASS_URL, wait_until="load", timeout=60_000)
-    time.sleep(5)
+    time.sleep(4)
 
-    if any(p in page.url.lower() for p in _LOGIN_PATTERNS):
-        raise RuntimeError(
-            "EZ-Pass session expired. Run `python -m src.main ezpass --setup`."
-        )
+    if _is_login_page(page):
+        print("  EZ-Pass session expired — attempting auto-login...")
+        _auto_login(page)
+        page.goto(EZPASS_URL, wait_until="load", timeout=60_000)
+        time.sleep(6)
 
     transactions = _parse_with_transponders(page)
     if not transactions:
-        time.sleep(5)
+        time.sleep(6)
         transactions = _parse_with_transponders(page)
     return transactions
 
@@ -180,6 +231,7 @@ def setup_login() -> None:
     if not profile_dir:
         raise RuntimeError("Set EZPASS_PROFILE_DIR in config/.env before running --setup.")
     print(f"Opening Chrome with profile: {profile_dir}")
+    _kill_profile_locks(profile_dir)
     with sync_playwright() as pw:
         ctx = pw.chromium.launch_persistent_context(
             user_data_dir=profile_dir,
@@ -194,7 +246,7 @@ def setup_login() -> None:
         for _ in range(150):
             time.sleep(2)
             try:
-                if not any(p in page.url.lower() for p in _LOGIN_PATTERNS):
+                if not _is_login_page(page):
                     print("Signed in — session saved.")
                     break
             except Exception:
