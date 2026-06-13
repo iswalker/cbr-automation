@@ -12,7 +12,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import amazon_enrich, config, email_ingest, notify, paypal_import, pipeline, queue_store, sheet
+from . import amazon_enrich, config, email_ingest, ezpass_import, notify, paypal_import, pipeline, queue_store, sheet
 from .parse_receipt import parse_image
 from .submit_rebate import RebateInput, submit
 
@@ -125,6 +125,19 @@ def cmd_enrich(args) -> None:
         print(f"  {line}")
 
 
+def cmd_ezpass(args) -> None:
+    if args.setup:
+        ezpass_import.setup_login()
+        return
+    account_id = config.env("EZPASS_ACCOUNT_ID", "") or args.account
+    if not account_id:
+        print("Specify --account <ynab-account-id> or set EZPASS_ACCOUNT_ID in config/.env")
+        return
+    lines = ezpass_import.run_import(account_id=account_id, dry_run=args.dry_run)
+    for line in lines:
+        print(f"  {line}")
+
+
 def cmd_paypal(args) -> None:
     if args.setup:
         paypal_import.setup_login()
@@ -171,6 +184,16 @@ def cmd_daily(_args) -> None:
         except Exception as exc:  # noqa: BLE001
             troubles.append(f"amazon-enrich FAILED: {type(exc).__name__}: {exc}")
 
+    ezpass_account = config.env("EZPASS_ACCOUNT_ID", "")
+    if config.env("EZPASS_PROFILE_DIR") and ezpass_account:
+        try:
+            for line in ezpass_import.run_import(account_id=ezpass_account):
+                print(f"  [ezpass] {line}")
+                if "ERROR" in line:
+                    troubles.append(f"ezpass-import: {line}")
+        except Exception as exc:  # noqa: BLE001
+            troubles.append(f"ezpass-import FAILED: {type(exc).__name__}: {exc}")
+
     paypal_account = config.env("PAYPAL_ACCOUNT_ID", "")
     if config.env("PAYPAL_PROFILE_DIR") and paypal_account:
         try:
@@ -204,6 +227,11 @@ def main(argv=None) -> int:
     s.add_argument("--limit", type=int, default=None, help="submit at most N pending rows")
     s.set_defaults(func=cmd_submit)
     sub.add_parser("daily", help="nightly job: fetch-email + auto-submit + email on troubles").set_defaults(func=cmd_daily)
+    s = sub.add_parser("ezpass", help="import EZ-Pass DE toll transactions into YNAB")
+    s.add_argument("--account", default="", help="YNAB account ID (or set EZPASS_ACCOUNT_ID in .env)")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--setup", action="store_true", help="open Chrome to log in to EZ-Pass")
+    s.set_defaults(func=cmd_ezpass)
     s = sub.add_parser("paypal", help="import PayPal activity transactions into YNAB")
     s.add_argument("--account", default="", help="YNAB account ID (or set PAYPAL_ACCOUNT_ID in .env)")
     s.add_argument("--dry-run", action="store_true")
