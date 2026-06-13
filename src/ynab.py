@@ -47,6 +47,25 @@ Rules:
 - line_item amounts must sum to total (adjust the last item if needed).
 """
 
+YNAB_MULTI_PROMPT = """\
+You are extracting data from an image that may contain one or more physical receipts.
+Return ONLY a JSON array — one object per receipt — each with exactly these keys:
+
+  "merchant":      string  - the store / brand name.
+  "purchase_date": string  - date of purchase as MM/DD/YYYY.
+  "total":         number  - grand total charged (plain decimal; no $ or commas).
+  "line_items":    array   - one object per line item:
+                             {"name": "short product name", "amount": 45.00}
+                             Strip SKU codes, quantities, and brand suffixes from names.
+                             amount is the line price after discounts.
+
+Rules:
+- If only one receipt is visible, still return a one-element array.
+- total is after all discounts (include shipping if charged).
+- Numbers must be plain decimals. No currency symbols or commas.
+- line_item amounts must sum to total (adjust the last item if needed).
+"""
+
 
 @dataclass
 class YnabReceipt:
@@ -195,6 +214,50 @@ def parse_image(path: Path) -> YnabReceipt:
         {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}},
         {"type": "text", "text": YNAB_PROMPT},
     ])
+
+
+def parse_image_multi(path: Path) -> list[YnabReceipt]:
+    """Parse one image that may contain multiple receipts. Returns one YnabReceipt per receipt."""
+    media_type = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+    img_data = base64.standard_b64encode(path.read_bytes()).decode("ascii")
+    model = config.env("OCR_MODEL", "claude-haiku-4-5")
+    client = anthropic.Anthropic()
+    msg = client.messages.create(
+        model=model,
+        max_tokens=2048,
+        messages=[{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": img_data}},
+            {"type": "text", "text": YNAB_MULTI_PROMPT},
+        ]}],
+    )
+    raw = "".join(b.text for b in msg.content if b.type == "text").strip()
+    if raw.startswith("```"):
+        raw = raw.split("```", 2)[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    start, end = raw.find("["), raw.rfind("]")
+    if start == -1 or end == -1:
+        raise ValueError(f"No JSON array in model response: {raw!r}")
+    objs = json.loads(raw[start:end + 1])
+    receipts = []
+    for obj in objs:
+        raw_items = obj.get("line_items") or []
+        line_items = []
+        for x in raw_items:
+            if isinstance(x, dict):
+                line_items.append({
+                    "name": str(x.get("name", "")).strip(),
+                    "amount": max(0.0, round(float(x.get("amount") or 0), 2)),
+                })
+            elif x:
+                line_items.append({"name": str(x).strip(), "amount": 0.0})
+        receipts.append(YnabReceipt(
+            merchant=str(obj.get("merchant", "")).strip(),
+            purchase_date=str(obj.get("purchase_date", "")).strip(),
+            total=max(0.0, round(float(obj.get("total") or 0), 2)),
+            line_items=line_items,
+        ))
+    return receipts
 
 
 def _to_ynab_date(purchase_date: str) -> str:

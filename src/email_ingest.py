@@ -138,21 +138,37 @@ def _process_message(msg: Message) -> list[str]:
     if directive in ("route", "enter_receipt"):
         from . import ynab  # lazy import keeps ynab optional when YNAB_API_KEY absent
         try:
-            if images:
-                ext, data = images[0]
-                proof = config.INBOX_DIR / f"{stamp}-{slug}-0{ext}"
-                proof.write_bytes(data)
-                receipt = ynab.parse_image(proof)
-            elif html:
-                receipt = ynab.parse_body(html)
-            elif plain_remainder:
-                receipt = ynab.parse_body(plain_remainder)
-            else:
-                return [f"directive found but no receipt content from {sender!r}"]
             if directive == "route":
+                if images:
+                    ext, data = images[0]
+                    proof = config.INBOX_DIR / f"{stamp}-{slug}-0{ext}"
+                    proof.write_bytes(data)
+                    receipt = ynab.parse_image(proof)
+                elif html:
+                    receipt = ynab.parse_body(html)
+                elif plain_remainder:
+                    receipt = ynab.parse_body(plain_remainder)
+                else:
+                    return [f"directive found but no receipt content from {sender!r}"]
                 return [ynab.post_transaction(receipt, directive_value)]
-            else:  # enter_receipt
-                return [ynab.enter_receipt(receipt)]
+            else:  # enter_receipt — parse each image (which may contain multiple receipts)
+                if images:
+                    results = []
+                    for i, (ext, data) in enumerate(images):
+                        proof = config.INBOX_DIR / f"{stamp}-{slug}-{i}{ext}"
+                        proof.write_bytes(data)
+                        try:
+                            for receipt in ynab.parse_image_multi(proof):
+                                results.append(ynab.enter_receipt(receipt))
+                        except Exception as exc:  # noqa: BLE001
+                            results.append(f"YNAB ERROR (image {i}): {type(exc).__name__}: {exc}")
+                    return results
+                elif html:
+                    return [ynab.enter_receipt(ynab.parse_body(html))]
+                elif plain_remainder:
+                    return [ynab.enter_receipt(ynab.parse_body(plain_remainder))]
+                else:
+                    return [f"directive found but no receipt content from {sender!r}"]
         except Exception as exc:  # noqa: BLE001
             return [f"YNAB ERROR: {type(exc).__name__}: {exc}"]
 
