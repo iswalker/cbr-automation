@@ -174,7 +174,8 @@ def cmd_daily(_args) -> None:
     paypal_account = config.env("PAYPAL_ACCOUNT_ID", "")
     if config.env("PAYPAL_PROFILE_DIR") and paypal_account:
         try:
-            for line in paypal_import.run_import(account_id=paypal_account):
+            for line in paypal_import.run_import(account_id=paypal_account,
+                                                   since=config.env("PAYPAL_IMPORT_SINCE", "")):
                 print(f"  [paypal] {line}")
                 if "ERROR" in line:
                     troubles.append(f"paypal-import: {line}")
