@@ -38,7 +38,7 @@ def _launch_ctx(pw):
 def _scrape_transactions(page: Page) -> list[dict]:
     """Return a list of {date, amount_millis, description} dicts from the activities page."""
     page.goto(PAYPAL_ACTIVITIES_URL, wait_until="load", timeout=60_000)
-    time.sleep(4)
+    time.sleep(6)
 
     url = page.url.lower()
     if "signin" in url or "login" in url or "auth" in url:
@@ -47,6 +47,13 @@ def _scrape_transactions(page: Page) -> list[dict]:
         )
 
     # Parse the rendered page text directly — more reliable than CSS selectors.
+    text = page.inner_text("body")
+    results = _parse_inner_text(text)
+    if results:
+        return results
+
+    # Give the page extra time in case of slow JS rendering, then retry once.
+    time.sleep(6)
     text = page.inner_text("body")
     results = _parse_inner_text(text)
     if results:
@@ -161,8 +168,11 @@ def _existing_txn_keys(budget: str, account_id: str) -> set[str]:
     return {f"{t['date']}|{t['amount']}" for t in txns if not t.get("deleted")}
 
 
-def run_import(account_id: str, dry_run: bool = False) -> list[str]:
-    """Scrape PayPal activities and create new YNAB transactions for unseen entries."""
+def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[str]:
+    """Scrape PayPal activities and create new YNAB transactions for unseen entries.
+
+    since: optional ISO date string (YYYY-MM-DD); skip transactions on or before this date.
+    """
     budget = _ynab._budget_id()
     payees = _ynab._active_payees()
     existing_keys = _existing_txn_keys(budget, account_id)
@@ -181,6 +191,9 @@ def run_import(account_id: str, dry_run: bool = False) -> list[str]:
 
     if not transactions:
         return ["No transactions found on PayPal activities page."]
+
+    if since:
+        transactions = [t for t in transactions if t["date"] > since]
 
     for txn in transactions:
         key = f"{txn['date']}|{txn['amount_millis']}"

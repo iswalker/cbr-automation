@@ -133,7 +133,7 @@ def cmd_paypal(args) -> None:
     if not account_id:
         print("Specify --account <ynab-account-id> or set PAYPAL_ACCOUNT_ID in config/.env")
         return
-    lines = paypal_import.run_import(account_id=account_id, dry_run=args.dry_run)
+    lines = paypal_import.run_import(account_id=account_id, dry_run=args.dry_run, since=args.since)
     for line in lines:
         print(f"  {line}")
 
@@ -206,6 +206,7 @@ def main(argv=None) -> int:
     s = sub.add_parser("paypal", help="import PayPal activity transactions into YNAB")
     s.add_argument("--account", default="", help="YNAB account ID (or set PAYPAL_ACCOUNT_ID in .env)")
     s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--since", default="", metavar="YYYY-MM-DD", help="only import transactions after this date")
     s.add_argument("--setup", action="store_true", help="open Chrome to log in to PayPal")
     s.set_defaults(func=cmd_paypal)
     s = sub.add_parser("enrich", help="enrich Amazon YNAB transactions with order line items")
