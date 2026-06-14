@@ -135,6 +135,7 @@ def _extract_order_details(page: Page, order_url: str, verbose: bool = False) ->
 
 def _build_subtransactions(items: list[dict], rewards: float, total_millis: int) -> list[dict]:
     """Build YNAB subtransactions list; last outflow item absorbs rounding remainder."""
+    rewards_memo = config.env("AMAZON_REWARDS_MEMO", "Rewards Points")
     subs = []
     allocated = 0
     for item in items:
@@ -143,7 +144,7 @@ def _build_subtransactions(items: list[dict], rewards: float, total_millis: int)
         allocated += amt
     if rewards:
         rewards_millis = int(round(rewards * 1000))  # inflow = positive
-        subs.append({"amount": rewards_millis, "memo": "Rewards Points"})
+        subs.append({"amount": rewards_millis, "memo": rewards_memo})
         allocated += rewards_millis
     diff = total_millis - allocated
     if diff:
