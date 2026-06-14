@@ -11,7 +11,6 @@ from pathlib import Path
 from playwright.sync_api import Page, sync_playwright
 
 from . import config
-from . import walmart_receipt
 from . import ynab as _ynab
 
 PAYPAL_ACTIVITIES_URL = "https://www.paypal.com/myaccount/activities"
@@ -265,8 +264,6 @@ def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[
     if since:
         transactions = [t for t in transactions if t["date"] > since]
 
-    walmart_queue: list[dict] = []
-
     for txn in transactions:
         key = f"{txn['date']}|{txn['amount_millis']}"
         if key in existing_keys:
@@ -316,61 +313,18 @@ def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[
             else:
                 new_txn["payee_name"] = txn["description"]
 
-        posted_txn_id: str | None = None
         if not dry_run:
-            resp = _ynab._api(
+            _ynab._api(
                 "POST",
                 f"/budgets/{budget}/transactions",
                 {"transaction": new_txn},
             )
-            posted_txn_id = (resp.get("data") or {}).get("transaction", {}).get("id")
 
         amount_dollars = txn["amount_millis"] / 1000.0
         tag = " [dry-run]" if dry_run else ""
         results.append(
             f"{txn['date']} {amount_dollars:+.2f} -> {payee_display}{tag}"
         )
-
-        # Queue Walmart transactions for receipt enrichment.
-        desc_upper = txn["description"].upper()
-        if not dry_run and posted_txn_id and ("WAL-MART" in desc_upper or "WALMART" in desc_upper):
-            m = re.search(r'#(\d+)', txn["description"])
-            if m:
-                walmart_queue.append({
-                    "txn_id": posted_txn_id,
-                    "txn_millis": txn["amount_millis"],
-                    "store_num": m.group(1),
-                    "date": txn["date"],
-                    "amount": abs(txn["amount_millis"]) / 1000.0,
-                })
-
-    # Enrich any Walmart transactions by fetching receipt line items.
-    if walmart_queue:
-        card_last4 = config.env("WALMART_CARD_LAST4", "")
-        if not card_last4:
-            results.append("WALMART: WALMART_CARD_LAST4 not set in config/.env — skipping receipt enrichment")
-        else:
-            walmart_headless = config.env("WALMART_HEADLESS", "false").lower() != "false"
-            with sync_playwright() as pw2:
-                browser = pw2.chromium.launch(headless=walmart_headless)
-                bctx = browser.new_context()
-                wpage = bctx.new_page()
-                try:
-                    for w in walmart_queue:
-                        status = walmart_receipt.fetch_and_split(
-                            page=wpage,
-                            budget=budget,
-                            ynab_txn_id=w["txn_id"],
-                            ynab_txn_millis=w["txn_millis"],
-                            store_num=w["store_num"],
-                            date=w["date"],
-                            amount=w["amount"],
-                            card_last4=card_last4,
-                        )
-                        results.append(f"WALMART #{w['store_num']} ${w['amount']:.2f}: {status}")
-                finally:
-                    bctx.close()
-                    browser.close()
 
     if not results:
         return ["All PayPal transactions already in YNAB."]
