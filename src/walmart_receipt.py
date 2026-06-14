@@ -24,8 +24,9 @@ and return ONLY a JSON array:
 Rules:
 - name: readable product name (2-5 words) inferred from the abbreviated receipt text.
   E.g. "BLACK PARTY" -> "Black Party Supplies", "TOY FIGURIN" -> "Toy Figure",
-       "RPC SUNGLAS" -> "Sunglasses", "COM TG 1PC" -> "Card Game".
-- For multi-unit lines like "2 AT 1 FOR 2.97", set amount to the line total (5.94).
+       "RPC SUNGLAS" -> "Sunglasses", "COM TG 1PC" -> "Card Game",
+       "MS TX BT BR" -> "Massage Body Brush".
+- For multi-unit lines like "2 AT 1 FOR 2.97" or "2@2.97", set amount to the line total (5.94).
   Include the quantity in the name only if it adds clarity, e.g. "Splash Pads (2)".
 - amount: line total as a positive decimal.
 - Exclude SUBTOTAL, TAX, TOTAL, payment tender, and CHANGE DUE lines.
@@ -46,18 +47,63 @@ def _get_store_zip(page: Page, store_num: str) -> str:
     return zip_code
 
 
-def _try_captcha(page: Page) -> None:
-    """Click the reCAPTCHA checkbox if visible. No-op if not found."""
-    try:
-        for frame in page.frames:
-            if "recaptcha" in frame.url.lower():
-                cb = frame.locator(".recaptcha-checkbox-border").first
-                if cb.is_visible(timeout=3_000):
-                    cb.click()
-                    time.sleep(4)
-                    return
-    except Exception:
-        pass
+def _react_set_input(page: Page, selector: str, value: str) -> bool:
+    """Set a React-controlled input's value by calling its onChange handler directly."""
+    result = page.evaluate("""
+        ([sel, val]) => {
+            const inp = document.querySelector(sel);
+            if (!inp) return false;
+            const nativeSetter = Object.getOwnPropertyDescriptor(
+                window.HTMLInputElement.prototype, 'value').set;
+            nativeSetter.call(inp, val);
+            if (inp._valueTracker) inp._valueTracker.setValue('');
+            const key = Object.keys(inp).find(k => k.startsWith('__reactEventHandlers'));
+            const evt = {
+                target: inp, type: 'change', bubbles: true, currentTarget: inp,
+                nativeEvent: new Event('change', {bubbles: true}),
+                preventDefault: () => {}, stopPropagation: () => {},
+                isPropagationStopped: () => false, isDefaultPrevented: () => false,
+                persist: () => {},
+            };
+            if (key && inp[key].onChange) {
+                inp[key].onChange(evt);
+            } else {
+                inp.dispatchEvent(new Event('input', {bubbles: true}));
+                inp.dispatchEvent(new Event('change', {bubbles: true}));
+            }
+            return inp.value === val;
+        }
+    """, [selector, value])
+    return bool(result)
+
+
+def _set_zip(page: Page, zip_code: str) -> None:
+    """Enter zip code into the receipt-lookup form's zip field."""
+    zip_inp = page.locator("input[aria-label='Enter Zip']").first
+    zip_inp.click()
+    page.keyboard.press("Control+a")
+    page.keyboard.press("Delete")
+    time.sleep(0.3)
+    _react_set_input(page, "input[aria-label='Enter Zip']", zip_code)
+    time.sleep(1)
+
+
+def _select_store(page: Page, store_num: str) -> bool:
+    """Click the store card matching store_num using a JS text walk."""
+    result = page.evaluate("""
+        (n) => {
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            let node;
+            while ((node = walker.nextNode())) {
+                if (node.textContent.includes('Store #' + n)) {
+                    node.parentElement.click();
+                    return true;
+                }
+            }
+            return false;
+        }
+    """, store_num)
+    return bool(result)
 
 
 def _vision_parse(page: Page) -> list[dict]:
@@ -98,7 +144,7 @@ def fetch_and_split(
 ) -> str:
     """
     Fill out walmart.com/receipt-lookup, parse line items, split the YNAB transaction.
-    Returns a status string. Runs with the caller's Playwright page.
+    Returns a status string. Runs with the caller's Playwright page (channel='chrome').
     """
     # 1. Store zip
     zip_code = _get_store_zip(page, store_num)
@@ -107,119 +153,66 @@ def fetch_and_split(
 
     # 2. Receipt lookup page
     page.goto(RECEIPT_LOOKUP_URL, wait_until="load", timeout=30_000)
-    time.sleep(3)
+    time.sleep(4)
 
     # 3. Enter zip and find stores
-    try:
-        zip_inp = page.locator(
-            "input[placeholder*='zip' i], input[id*='zip' i], input[name*='zip' i], "
-            "input[aria-label*='zip' i], input[aria-label*='location' i]"
-        ).first
-        zip_inp.wait_for(state="visible", timeout=8_000)
-        zip_inp.fill(zip_code)
-    except Exception as exc:
-        return f"zip input not found: {exc}"
+    _set_zip(page, zip_code)
 
+    # Click "Select Location" to search
     try:
-        page.locator(
-            "button:has-text('Find'), button:has-text('Search'), "
-            "button[type='submit'], button[aria-label*='find' i]"
-        ).first.click()
-        time.sleep(3)
+        page.locator("button:has-text('Select Location')").first.click()
+        time.sleep(5)
     except Exception:
         page.keyboard.press("Enter")
-        time.sleep(3)
+        time.sleep(5)
+
+    # Verify stores appeared
+    text = page.inner_text("body")
+    if f"Store #{store_num}" not in text:
+        return f"store #{store_num} not found after entering zip {zip_code}"
 
     # 4. Select the matching store
-    try:
-        page.locator(f"text=#{store_num}").first.click()
-        time.sleep(2)
-    except Exception as exc:
-        return f"store #{store_num} not found in list after entering zip {zip_code}: {exc}"
+    if not _select_store(page, store_num):
+        return f"could not click store #{store_num} in list"
+    time.sleep(2)
 
     # 5. Purchase date
     date_obj = datetime.strptime(date, "%Y-%m-%d")
-    date_filled = False
-    for sel in [
-        "input[placeholder='MM/DD/YYYY']",
-        "input[placeholder*='date' i]",
-        "input[aria-label*='date' i]",
-        "input[type='date']",
-    ]:
-        try:
-            inp = page.locator(sel).first
-            if inp.is_visible(timeout=3_000):
-                inp.fill(date_obj.strftime("%m/%d/%Y"))
-                date_filled = True
-                break
-        except Exception:
-            pass
-    if not date_filled:
-        # Try separate MM / DD / YYYY inputs
-        try:
-            fields = page.locator("input[maxlength='2'], input[maxlength='4']").all()
-            if len(fields) >= 3:
-                fields[0].fill(date_obj.strftime("%m"))
-                fields[1].fill(date_obj.strftime("%d"))
-                fields[2].fill(date_obj.strftime("%Y"))
-                date_filled = True
-        except Exception:
-            pass
-    if not date_filled:
-        return "purchase date field not found"
+    date_str = date_obj.strftime("%m/%d/%Y")
+    _react_set_input(page, "#purchase-date-field", date_str)
+    time.sleep(0.3)
 
-    # 6. Card type → Debit
+    # 6. Card type → Mastercard (Walmart debit card is Mastercard)
     try:
-        page.locator("select").first.select_option(label="Debit")
+        page.locator("select#card-type").select_option(label="Mastercard")
     except Exception:
         try:
-            page.locator("label:has-text('Debit'), input[value*='debit' i]").first.click()
+            page.locator("select#card-type").select_option(label="Debit")
         except Exception:
             pass
+    time.sleep(0.3)
 
     # 7. Last 4 digits
-    try:
-        last4 = page.locator(
-            "input[maxlength='4'], input[placeholder*='last 4' i], "
-            "input[aria-label*='last 4' i], input[aria-label*='card' i]"
-        ).first
-        last4.wait_for(state="visible", timeout=5_000)
-        last4.fill(card_last4)
-    except Exception as exc:
-        return f"last-4 input not found: {exc}"
+    _react_set_input(page, "#last-digit", card_last4)
+    time.sleep(0.3)
 
     # 8. Receipt total
-    try:
-        amt_inp = page.locator(
-            "input[placeholder*='total' i], input[placeholder*='amount' i], "
-            "input[aria-label*='total' i], input[aria-label*='amount' i]"
-        ).first
-        amt_inp.wait_for(state="visible", timeout=5_000)
-        amt_inp.fill(f"{amount:.2f}")
-    except Exception as exc:
-        return f"total amount input not found: {exc}"
-
+    _react_set_input(page, "#bill-amount", f"{amount:.2f}")
     time.sleep(1)
 
-    # 9. Captcha
-    _try_captcha(page)
-
-    # 10. Submit
+    # 9. Submit
     try:
-        page.locator(
-            "button:has-text('Look up'), button:has-text('Submit'), "
-            "button[type='submit']:visible"
-        ).last.click()
-        time.sleep(5)
+        page.locator("button:has-text('Lookup receipt')").first.click(timeout=10_000)
+        time.sleep(8)
     except Exception as exc:
         return f"submit button not found: {exc}"
 
-    # 11. Parse the receipt via Claude vision
+    # 10. Parse the receipt via Claude vision
     items = _vision_parse(page)
     if not items:
         return "submitted but no line items parsed from receipt page"
 
-    # 12. Build subtransactions (last item absorbs rounding)
+    # 11. Build subtransactions (last item absorbs rounding)
     subs: list[dict] = []
     allocated = 0
     for i, item in enumerate(items):

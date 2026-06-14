@@ -175,15 +175,6 @@ def cmd_daily(_args) -> None:
         elif "sheet update FAILED" in res["msg"] or "sheet: " in res["msg"]:
             troubles.append(f"SHEET NOT UPDATED: {res['merchant']} — {res['msg']}")
 
-    if config.env("AMAZON_PROFILE_DIR"):
-        try:
-            for line in amazon_enrich.enrich():
-                print(f"  [amazon] {line}")
-                if "ERROR" in line:
-                    troubles.append(f"amazon-enrich: {line}")
-        except Exception as exc:  # noqa: BLE001
-            troubles.append(f"amazon-enrich FAILED: {type(exc).__name__}: {exc}")
-
     ezpass_account = config.env("EZPASS_ACCOUNT_ID", "")
     if config.env("EZPASS_PROFILE_DIR") and ezpass_account:
         try:
@@ -204,6 +195,17 @@ def cmd_daily(_args) -> None:
                     troubles.append(f"paypal-import: {line}")
         except Exception as exc:  # noqa: BLE001
             troubles.append(f"paypal-import FAILED: {type(exc).__name__}: {exc}")
+
+    # Run Amazon enrich after PayPal import so any Amazon transactions imported this run
+    # are enriched in the same daily job rather than waiting until the next day.
+    if config.env("AMAZON_PROFILE_DIR"):
+        try:
+            for line in amazon_enrich.enrich():
+                print(f"  [amazon] {line}")
+                if "ERROR" in line:
+                    troubles.append(f"amazon-enrich: {line}")
+        except Exception as exc:  # noqa: BLE001
+            troubles.append(f"amazon-enrich FAILED: {type(exc).__name__}: {exc}")
 
     if troubles:
         body = ("The nightly CBR rebate run flagged the following items:\n\n"
