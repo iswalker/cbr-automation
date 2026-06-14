@@ -28,9 +28,17 @@ _LINE_ITEM_RULES = """\
   "tax":           number  - sales tax amount as a plain decimal (0 if no tax line on receipt).
   "line_items":    array   - one object per DISTINCT product:
                              {"name": "short product name", "quantity": 1, "amount": 45.00}
-                             name: core product name only — strip SKU codes, quantities,
-                             unit counts, manufacturer/brand suffixes, and footnotes.
-                             E.g. "ViRadChem Binder 120 capsules by CellCore" -> "ViRadChem Binder".
+                             name: core product name only — strip ALL of the following:
+                               • SKU codes, item numbers, and barcodes
+                               • Quantities, unit counts, and size descriptors (e.g. "120ct", "500mg")
+                               • Form-factor words: Capsules, Powder, Tablets, Softgels, Liquid,
+                                 Drops, Spray, Cream, Oil, Gummies, Chews, Lozenges, Syrup,
+                                 Extract, Tincture, Gel, Patch, Suppository, Sachet
+                               • Manufacturer/brand suffixes and footnotes
+                             E.g. "ViRadChem Binder 120 Capsules by CellCore" -> "ViRadChem Binder"
+                                  "D-Ribose Powder 500g" -> "D-Ribose"
+                                  "TUDCA Capsules" -> "TUDCA"
+                                  "MicroMag Capsules" -> "MicroMag"
                              quantity: integer count of this item (merge duplicate lines).
                              amount: TOTAL line price for all units after discounts (pre-tax).
                              line_item amounts must sum to (total minus tax).

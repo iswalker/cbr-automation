@@ -108,6 +108,11 @@ def _extract_order_details(page: Page, order_url: str, verbose: bool = False) ->
         print(f"    order URL: {order_url}")
     page.goto(order_url, wait_until="networkidle")
     page.wait_for_timeout(1500)
+    if "ap/signin" in page.url or "ap/cvf" in page.url:
+        raise RuntimeError(
+            "Amazon session expired. Set AMAZON_HEADLESS=false and re-run "
+            "`python -m src.main enrich --setup` to log in again."
+        )
     img_b64 = base64.standard_b64encode(page.screenshot(full_page=True)).decode()
     raw = _vision(img_b64, _ORDER_PROMPT)
     if verbose:
