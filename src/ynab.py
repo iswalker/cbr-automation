@@ -25,24 +25,31 @@ _CREDIT_TYPES = {"creditCard", "lineOfCredit"}
 _CASH_TYPES = {"checking", "savings", "cash", "payPal", "merchantAccount", "investmentAccount", "otherAsset"}
 
 _LINE_ITEM_RULES = """\
-  "tax":           number  - sales tax amount as a plain decimal (0 if no tax line on receipt).
+  "tax":           number  - sales tax as a plain decimal (0 if none).
+  "coupon":        number  - order-level coupon / promo-code discount as a positive decimal (0 if none).
+                             E.g. "Coupon Code (SUMMER20): -$67.39" -> 67.39.
+                             Covers promo codes, order discounts, and any lump-sum discount line in
+                             the order summary. Do NOT include per-item sale prices here.
+  "coupon_memo":   string  - short label for the coupon (e.g. "Coupon SUMMER20", "Promo Discount").
+                             Use "Discount" if no specific code is shown. Empty string if coupon is 0.
   "line_items":    array   - one object per DISTINCT product:
                              {"name": "short product name", "quantity": 1, "amount": 45.00}
                              name: core product name only — strip ALL of the following:
-                               • SKU codes, item numbers, and barcodes
-                               • Quantities, unit counts, and size descriptors (e.g. "120ct", "500mg")
-                               • Form-factor words: Capsules, Powder, Tablets, Softgels, Liquid,
+                               * SKU codes, item numbers, and barcodes
+                               * Quantities, unit counts, and size descriptors (e.g. "120ct", "500mg")
+                               * Form-factor words: Capsules, Powder, Tablets, Softgels, Liquid,
                                  Drops, Spray, Cream, Oil, Gummies, Chews, Lozenges, Syrup,
                                  Extract, Tincture, Gel, Patch, Suppository, Sachet
-                               • Manufacturer/brand suffixes and footnotes
+                               * Manufacturer/brand suffixes and footnotes
                              E.g. "ViRadChem Binder 120 Capsules by CellCore" -> "ViRadChem Binder"
                                   "D-Ribose Powder 500g" -> "D-Ribose"
                                   "TUDCA Capsules" -> "TUDCA"
                                   "MicroMag Capsules" -> "MicroMag"
                              quantity: integer count of this item (merge duplicate lines).
-                             amount: TOTAL line price for all units after discounts (pre-tax).
-                             line_item amounts must sum to (total minus tax).
-                             If individual prices are not visible, split (total minus tax) evenly.\
+                             amount: full pre-coupon unit price x quantity (before order discounts).
+                             line_item amounts must sum to (total + coupon - tax), i.e. the subtotal
+                             before the coupon was applied.
+                             If individual prices are not visible, split that subtotal evenly.\
 """
 
 YNAB_PROMPT = f"""\
@@ -57,9 +64,9 @@ budgeting app. Return ONLY a single JSON object with exactly these keys:
 {_LINE_ITEM_RULES}
 
 Rules:
-- total is the amount after any member/coupon discounts (include shipping if charged).
+- total is the grand total charged (after all coupons, including shipping).
 - Numbers must be plain decimals. No currency symbols or commas.
-- line_item amounts must sum to total (adjust the last item if needed).
+- line_item amounts sum to (total + coupon - tax). Adjust the last item if needed.
 """
 
 YNAB_MULTI_PROMPT = f"""\
@@ -74,9 +81,9 @@ Return ONLY a JSON array — one object per receipt — each with exactly these 
 
 Rules:
 - If only one receipt is visible, still return a one-element array.
-- total is after all discounts (include shipping if charged).
+- total is the grand total charged (after all coupons, including shipping).
 - Numbers must be plain decimals. No currency symbols or commas.
-- line_item amounts must sum to total (adjust the last item if needed).
+- line_item amounts sum to (total + coupon - tax). Adjust the last item if needed.
 """
 
 
@@ -87,6 +94,8 @@ class YnabReceipt:
     total: float
     line_items: list[dict]  # [{"name": str, "quantity": int, "amount": float}, ...]
     tax: float = 0.0
+    coupon: float = 0.0
+    coupon_memo: str = "Discount"
 
 
 _UUID_RE = __import__("re").compile(
@@ -211,6 +220,8 @@ def _parse_ynab_content(content: list[dict]) -> YnabReceipt:
         total=max(0.0, round(float(obj.get("total") or 0), 2)),
         line_items=line_items,
         tax=max(0.0, round(float(obj.get("tax") or 0), 2)),
+        coupon=max(0.0, round(float(obj.get("coupon") or 0), 2)),
+        coupon_memo=str(obj.get("coupon_memo") or "Discount").strip() or "Discount",
     )
 
 
@@ -274,6 +285,8 @@ def parse_image_multi(path: Path) -> list[YnabReceipt]:
             total=max(0.0, round(float(obj.get("total") or 0), 2)),
             line_items=line_items,
             tax=max(0.0, round(float(obj.get("tax") or 0), 2)),
+            coupon=max(0.0, round(float(obj.get("coupon") or 0), 2)),
+            coupon_memo=str(obj.get("coupon_memo") or "Discount").strip() or "Discount",
         ))
     return receipts
 
@@ -340,7 +353,9 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
 
     if receipt.line_items:
         tax_millis = -int(round(receipt.tax * 1000)) if receipt.tax > 0 else 0
-        subtotal_millis = total_millis - tax_millis
+        coupon_millis = int(round(receipt.coupon * 1000)) if receipt.coupon > 0 else 0
+        # items sum to pre-coupon subtotal = total + coupon - tax
+        item_total_millis = total_millis - coupon_millis - tax_millis
         subs = []
         allocated = 0
         for i, item in enumerate(receipt.line_items):
@@ -348,8 +363,10 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
                 amt = -int(round(item["amount"] * 1000))
                 allocated += amt
             else:
-                amt = subtotal_millis - allocated  # last item absorbs pre-tax rounding
+                amt = item_total_millis - allocated  # last item absorbs rounding
             subs.append({"amount": amt, "memo": _item_memo(item)})
+        if coupon_millis:
+            subs.append({"amount": coupon_millis, "memo": receipt.coupon_memo})
         if tax_millis:
             subs.append({"amount": tax_millis, "memo": "Tax"})
         txn["subtransactions"] = subs
@@ -447,9 +464,10 @@ def enter_receipt(receipt: YnabReceipt) -> str:
             f"-> {memo!r}"
         )
 
-    # Build subtransactions — last item absorbs pre-tax rounding; tax is its own row.
+    # Build subtransactions — last item absorbs rounding; coupon and tax are their own rows.
     tax_millis = -int(round(receipt.tax * 1000)) if receipt.tax > 0 else 0
-    subtotal_millis = total_millis - tax_millis
+    coupon_millis = int(round(receipt.coupon * 1000)) if receipt.coupon > 0 else 0
+    item_total_millis = total_millis - coupon_millis - tax_millis
     subs = []
     allocated = 0
     for i, item in enumerate(receipt.line_items):
@@ -457,8 +475,10 @@ def enter_receipt(receipt: YnabReceipt) -> str:
             amt = -int(round(item["amount"] * 1000))
             allocated += amt
         else:
-            amt = subtotal_millis - allocated  # last item absorbs pre-tax rounding
+            amt = item_total_millis - allocated  # last item absorbs rounding
         subs.append({"amount": amt, "memo": _item_memo(item)})
+    if coupon_millis:
+        subs.append({"amount": coupon_millis, "memo": receipt.coupon_memo})
     if tax_millis:
         subs.append({"amount": tax_millis, "memo": "Tax"})
 
@@ -469,6 +489,8 @@ def enter_receipt(receipt: YnabReceipt) -> str:
     )
 
     item_names = ", ".join(_item_memo(item) for item in receipt.line_items)
+    if coupon_millis:
+        item_names += f", {receipt.coupon_memo} (+${receipt.coupon:.2f})"
     if tax_millis:
         item_names += f", Tax (${receipt.tax:.2f})"
     return (
