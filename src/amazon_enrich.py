@@ -26,8 +26,14 @@ This is an Amazon order details page. Return ONLY a JSON object:
   "rewards_discount": 7.06
 }
 Rules:
-- name: core product name, 3-5 words max — strip specs, dimensions, sold-by info.
-  E.g. "SwitchBot 2025 Automatic Curtain Opener 3 Rod-Bluetooth Remote..." -> "SwitchBot Curtain Opener".
+- name: core product name, 3-5 words max. Strip ALL of:
+    • specs, dimensions, quantities, unit counts (e.g. "120ct", "500mg", "3-pack")
+    • sold-by / brand suffixes and footnotes
+    • form-factor words: Capsules, Powder, Tablets, Softgels, Liquid, Drops, Spray,
+      Cream, Oil, Gummies, Chews, Lozenges, Syrup, Extract, Tincture, Gel, Patch
+  E.g. "SwitchBot 2025 Automatic Curtain Opener 3 Rod-Bluetooth Remote..." -> "SwitchBot Curtain Opener"
+       "Palmitoylethanolamide (PEA) Capsules 120ct" -> "Palmitoylethanolamide"
+       "TUDCA Capsules" -> "TUDCA"
 - price: the item's line price as a positive decimal.
 - rewards_discount: a Rewards Points line item that REDUCES the grand total (shown as a negative
   amount like "-$7.06" in the Order Summary section). Do NOT count future cashback, credit card
@@ -106,8 +112,8 @@ def _extract_order_details(page: Page, order_url: str, verbose: bool = False) ->
     """Navigate to the order page and extract items + rewards discount via Claude vision."""
     if verbose:
         print(f"    order URL: {order_url}")
-    page.goto(order_url, wait_until="networkidle")
-    page.wait_for_timeout(1500)
+    page.goto(order_url, wait_until="load", timeout=60_000)
+    page.wait_for_timeout(2000)
     if "ap/signin" in page.url or "ap/cvf" in page.url:
         raise RuntimeError(
             "Amazon session expired. Set AMAZON_HEADLESS=false and re-run "
@@ -162,8 +168,8 @@ def setup_login() -> None:
             headless=False,
         )
         page = ctx.new_page()
-        page.goto("https://www.amazon.com/ap/signin")
-        # Poll until no longer on the sign-in page.
+        page.goto("https://www.amazon.com/", wait_until="load", timeout=30_000)
+        # Poll until signed in (home page, not redirected to login).
         for _ in range(150):  # up to 5 min
             time.sleep(2)
             try:
@@ -171,7 +177,7 @@ def setup_login() -> None:
             except Exception:
                 break
             if "ap/signin" not in url and "ap/cvf" not in url:
-                print(f"Signed in — session saved. (redirected to {url})")
+                print(f"Signed in — session saved. (url: {url})")
                 break
         else:
             print("Timed out waiting for sign-in. Re-run --setup and try again.")
