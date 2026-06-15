@@ -26,12 +26,17 @@ _CASH_TYPES = {"checking", "savings", "cash", "payPal", "merchantAccount", "inve
 
 _LINE_ITEM_RULES = """\
   "tax":           number  - sales tax as a plain decimal (0 if none).
-  "coupon":        number  - order-level coupon / promo-code discount as a positive decimal (0 if none).
+  "coupon":        number  - order-level promo-code discount as a positive decimal (0 if none).
                              E.g. "Coupon Code (SUMMER20): -$67.39" -> 67.39.
-                             Covers promo codes, order discounts, and any lump-sum discount line in
-                             the order summary. Do NOT include per-item sale prices here.
+                             Only for explicit discount/promo codes applied to the order total.
+                             Do NOT use for per-item sale markdowns (baked into item amounts below)
+                             or for loyalty/rewards credits (use "rewards" below).
   "coupon_memo":   string  - short label for the coupon (e.g. "Coupon SUMMER20", "Promo Discount").
-                             Use "Discount" if no specific code is shown. Empty string if coupon is 0.
+                             Empty string if coupon is 0.
+  "rewards":       number  - loyalty-points / store-rewards / gift-card credits applied to the
+                             order as a positive decimal (0 if none).
+                             E.g. "LE Rewards Applied: -$6.00" -> 6.00.
+  "rewards_memo":  string  - short label (e.g. "LE Rewards", "Rewards Points"). "" if rewards is 0.
   "line_items":    array   - one object per DISTINCT product:
                              {"name": "short product name", "quantity": 1, "amount": 45.00}
                              name: core product name only — strip ALL of the following:
@@ -46,9 +51,11 @@ _LINE_ITEM_RULES = """\
                                   "TUDCA Capsules" -> "TUDCA"
                                   "MicroMag Capsules" -> "MicroMag"
                              quantity: integer count of this item (merge duplicate lines).
-                             amount: full pre-coupon unit price x quantity (before order discounts).
-                             line_item amounts must sum to (total + coupon - tax), i.e. the subtotal
-                             before the coupon was applied.
+                             amount: the actual discounted price paid for this item x quantity.
+                                     Use the inline sale price shown on the receipt (e.g. $21.00,
+                                     NOT the crossed-out retail price $22.50). Per-item sale
+                                     markdowns are baked in here — do NOT add a coupon for them.
+                             line_item amounts must sum to (total + coupon + rewards - tax).
                              If individual prices are not visible, split that subtotal evenly.\
 """
 
@@ -64,9 +71,9 @@ budgeting app. Return ONLY a single JSON object with exactly these keys:
 {_LINE_ITEM_RULES}
 
 Rules:
-- total is the grand total charged (after all coupons, including shipping).
+- total is the grand total charged (after all discounts and rewards, including shipping).
 - Numbers must be plain decimals. No currency symbols or commas.
-- line_item amounts sum to (total + coupon - tax). Adjust the last item if needed.
+- line_item amounts sum to (total + coupon + rewards - tax). Adjust the last item if needed.
 """
 
 YNAB_MULTI_PROMPT = f"""\
@@ -81,9 +88,9 @@ Return ONLY a JSON array — one object per receipt — each with exactly these 
 
 Rules:
 - If only one receipt is visible, still return a one-element array.
-- total is the grand total charged (after all coupons, including shipping).
+- total is the grand total charged (after all discounts and rewards, including shipping).
 - Numbers must be plain decimals. No currency symbols or commas.
-- line_item amounts sum to (total + coupon - tax). Adjust the last item if needed.
+- line_item amounts sum to (total + coupon + rewards - tax). Adjust the last item if needed.
 """
 
 
@@ -96,6 +103,8 @@ class YnabReceipt:
     tax: float = 0.0
     coupon: float = 0.0
     coupon_memo: str = "Discount"
+    rewards: float = 0.0
+    rewards_memo: str = "Rewards"
 
 
 _UUID_RE = __import__("re").compile(
@@ -222,6 +231,8 @@ def _parse_ynab_content(content: list[dict]) -> YnabReceipt:
         tax=max(0.0, round(float(obj.get("tax") or 0), 2)),
         coupon=max(0.0, round(float(obj.get("coupon") or 0), 2)),
         coupon_memo=str(obj.get("coupon_memo") or "Discount").strip() or "Discount",
+        rewards=max(0.0, round(float(obj.get("rewards") or 0), 2)),
+        rewards_memo=str(obj.get("rewards_memo") or "Rewards").strip() or "Rewards",
     )
 
 
@@ -287,6 +298,8 @@ def parse_image_multi(path: Path) -> list[YnabReceipt]:
             tax=max(0.0, round(float(obj.get("tax") or 0), 2)),
             coupon=max(0.0, round(float(obj.get("coupon") or 0), 2)),
             coupon_memo=str(obj.get("coupon_memo") or "Discount").strip() or "Discount",
+            rewards=max(0.0, round(float(obj.get("rewards") or 0), 2)),
+            rewards_memo=str(obj.get("rewards_memo") or "Rewards").strip() or "Rewards",
         ))
     return receipts
 
@@ -354,8 +367,9 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
     if receipt.line_items:
         tax_millis = -int(round(receipt.tax * 1000)) if receipt.tax > 0 else 0
         coupon_millis = int(round(receipt.coupon * 1000)) if receipt.coupon > 0 else 0
-        # items sum to pre-coupon subtotal = total + coupon - tax
-        item_total_millis = total_millis - coupon_millis - tax_millis
+        rewards_millis = int(round(receipt.rewards * 1000)) if receipt.rewards > 0 else 0
+        # items at discounted prices sum to: total + coupon + rewards - tax
+        item_total_millis = total_millis - coupon_millis - rewards_millis - tax_millis
         subs = []
         allocated = 0
         for i, item in enumerate(receipt.line_items):
@@ -367,6 +381,8 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
             subs.append({"amount": amt, "memo": _item_memo(item)})
         if coupon_millis:
             subs.append({"amount": coupon_millis, "memo": receipt.coupon_memo})
+        if rewards_millis:
+            subs.append({"amount": rewards_millis, "memo": receipt.rewards_memo})
         if tax_millis:
             subs.append({"amount": tax_millis, "memo": "Tax"})
         txn["subtransactions"] = subs
@@ -464,10 +480,12 @@ def enter_receipt(receipt: YnabReceipt) -> str:
             f"-> {memo!r}"
         )
 
-    # Build subtransactions — last item absorbs rounding; coupon and tax are their own rows.
+    # Build subtransactions — last item absorbs rounding; coupon, rewards, and tax are their own rows.
     tax_millis = -int(round(receipt.tax * 1000)) if receipt.tax > 0 else 0
     coupon_millis = int(round(receipt.coupon * 1000)) if receipt.coupon > 0 else 0
-    item_total_millis = total_millis - coupon_millis - tax_millis
+    rewards_millis = int(round(receipt.rewards * 1000)) if receipt.rewards > 0 else 0
+    # items at discounted prices sum to: total + coupon + rewards - tax
+    item_total_millis = total_millis - coupon_millis - rewards_millis - tax_millis
     subs = []
     allocated = 0
     for i, item in enumerate(receipt.line_items):
@@ -479,6 +497,8 @@ def enter_receipt(receipt: YnabReceipt) -> str:
         subs.append({"amount": amt, "memo": _item_memo(item)})
     if coupon_millis:
         subs.append({"amount": coupon_millis, "memo": receipt.coupon_memo})
+    if rewards_millis:
+        subs.append({"amount": rewards_millis, "memo": receipt.rewards_memo})
     if tax_millis:
         subs.append({"amount": tax_millis, "memo": "Tax"})
 
@@ -491,6 +511,8 @@ def enter_receipt(receipt: YnabReceipt) -> str:
     item_names = ", ".join(_item_memo(item) for item in receipt.line_items)
     if coupon_millis:
         item_names += f", {receipt.coupon_memo} (+${receipt.coupon:.2f})"
+    if rewards_millis:
+        item_names += f", {receipt.rewards_memo} (+${receipt.rewards:.2f})"
     if tax_millis:
         item_names += f", Tax (${receipt.tax:.2f})"
     return (
