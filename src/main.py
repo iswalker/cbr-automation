@@ -155,7 +155,8 @@ def cmd_paypal(args) -> None:
     if not account_id:
         print("Specify --account <ynab-account-id> or set PAYPAL_ACCOUNT_ID in config/.env")
         return
-    lines = paypal_import.run_import(account_id=account_id, dry_run=args.dry_run, since=args.since)
+    since = args.since or config.env("PAYPAL_IMPORT_SINCE", "")
+    lines = paypal_import.run_import(account_id=account_id, dry_run=args.dry_run, since=since)
     for line in lines:
         print(f"  {line}")
 
