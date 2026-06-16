@@ -26,6 +26,7 @@ _CASH_TYPES = {"checking", "savings", "cash", "payPal", "merchantAccount", "inve
 
 _LINE_ITEM_RULES = """\
   "tax":           number  - sales tax as a plain decimal (0 if none).
+  "shipping":      number  - shipping and handling charges as a plain decimal (0 if none).
   "coupon":        number  - order-level promo-code discount as a positive decimal (0 if none).
                              E.g. "Coupon Code (SUMMER20): -$67.39" -> 67.39.
                              Only for explicit discount/promo codes applied to the order total.
@@ -37,7 +38,7 @@ _LINE_ITEM_RULES = """\
                              order as a positive decimal (0 if none).
                              E.g. "LE Rewards Applied: -$6.00" -> 6.00.
   "rewards_memo":  string  - short label (e.g. "LE Rewards", "Rewards Points"). "" if rewards is 0.
-  "line_items":    array   - one object per DISTINCT product:
+  "line_items":    array   - one object per DISTINCT product (do NOT include shipping here):
                              {"name": "short product name", "quantity": 1, "amount": 45.00}
                              name: core product name only — strip ALL of the following:
                                * SKU codes, item numbers, and barcodes
@@ -55,7 +56,7 @@ _LINE_ITEM_RULES = """\
                                      Use the inline sale price shown on the receipt (e.g. $21.00,
                                      NOT the crossed-out retail price $22.50). Per-item sale
                                      markdowns are baked in here — do NOT add a coupon for them.
-                             line_item amounts must sum to (total + coupon + rewards - tax).
+                             line_item amounts must sum to (total + coupon + rewards - tax - shipping).
                              If individual prices are not visible, split that subtotal evenly.\
 """
 
@@ -67,13 +68,13 @@ budgeting app. Return ONLY a single JSON object with exactly these keys:
   "purchase_date": string  - date of purchase as MM/DD/YYYY. Read the date carefully —
                              use the month printed on the receipt, not today's month.
   "total":         number  - grand total actually charged (plain decimal like 125.34;
-                             no $ or commas; include shipping if charged).
+                             no $ or commas; includes shipping).
 {_LINE_ITEM_RULES}
 
 Rules:
 - total is the grand total charged (after all discounts and rewards, including shipping).
 - Numbers must be plain decimals. No currency symbols or commas.
-- line_item amounts sum to (total + coupon + rewards - tax). Adjust the last item if needed.
+- line_item amounts sum to (total + coupon + rewards - tax - shipping). Adjust the last item if needed.
 """
 
 YNAB_MULTI_PROMPT = f"""\
@@ -83,14 +84,14 @@ Return ONLY a JSON array — one object per receipt — each with exactly these 
   "merchant":      string  - the store / brand name.
   "purchase_date": string  - date of purchase as MM/DD/YYYY. Read the date carefully —
                              use the month printed on the receipt, not today's month.
-  "total":         number  - grand total charged (plain decimal; no $ or commas).
+  "total":         number  - grand total charged (plain decimal; no $ or commas; includes shipping).
 {_LINE_ITEM_RULES}
 
 Rules:
 - If only one receipt is visible, still return a one-element array.
 - total is the grand total charged (after all discounts and rewards, including shipping).
 - Numbers must be plain decimals. No currency symbols or commas.
-- line_item amounts sum to (total + coupon + rewards - tax). Adjust the last item if needed.
+- line_item amounts sum to (total + coupon + rewards - tax - shipping). Adjust the last item if needed.
 """
 
 
@@ -101,6 +102,7 @@ class YnabReceipt:
     total: float
     line_items: list[dict]  # [{"name": str, "quantity": int, "amount": float}, ...]
     tax: float = 0.0
+    shipping: float = 0.0
     coupon: float = 0.0
     coupon_memo: str = "Discount"
     rewards: float = 0.0
@@ -229,6 +231,7 @@ def _parse_ynab_content(content: list[dict]) -> YnabReceipt:
         total=max(0.0, round(float(obj.get("total") or 0), 2)),
         line_items=line_items,
         tax=max(0.0, round(float(obj.get("tax") or 0), 2)),
+        shipping=max(0.0, round(float(obj.get("shipping") or 0), 2)),
         coupon=max(0.0, round(float(obj.get("coupon") or 0), 2)),
         coupon_memo=str(obj.get("coupon_memo") or "Discount").strip() or "Discount",
         rewards=max(0.0, round(float(obj.get("rewards") or 0), 2)),
@@ -296,6 +299,7 @@ def parse_image_multi(path: Path) -> list[YnabReceipt]:
             total=max(0.0, round(float(obj.get("total") or 0), 2)),
             line_items=line_items,
             tax=max(0.0, round(float(obj.get("tax") or 0), 2)),
+            shipping=max(0.0, round(float(obj.get("shipping") or 0), 2)),
             coupon=max(0.0, round(float(obj.get("coupon") or 0), 2)),
             coupon_memo=str(obj.get("coupon_memo") or "Discount").strip() or "Discount",
             rewards=max(0.0, round(float(obj.get("rewards") or 0), 2)),
@@ -366,10 +370,11 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
 
     if receipt.line_items:
         tax_millis = -int(round(receipt.tax * 1000)) if receipt.tax > 0 else 0
+        shipping_millis = -int(round(receipt.shipping * 1000)) if receipt.shipping > 0 else 0
         coupon_millis = int(round(receipt.coupon * 1000)) if receipt.coupon > 0 else 0
         rewards_millis = int(round(receipt.rewards * 1000)) if receipt.rewards > 0 else 0
-        # items at discounted prices sum to: total + coupon + rewards - tax
-        item_total_millis = total_millis - coupon_millis - rewards_millis - tax_millis
+        # items at discounted prices sum to: total + coupon + rewards - tax - shipping
+        item_total_millis = total_millis - coupon_millis - rewards_millis - tax_millis - shipping_millis
         subs = []
         allocated = 0
         for i, item in enumerate(receipt.line_items):
@@ -383,6 +388,8 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
             subs.append({"amount": coupon_millis, "memo": receipt.coupon_memo})
         if rewards_millis:
             subs.append({"amount": rewards_millis, "memo": receipt.rewards_memo})
+        if shipping_millis:
+            subs.append({"amount": shipping_millis, "memo": "Shipping"})
         if tax_millis:
             subs.append({"amount": tax_millis, "memo": "Tax"})
         txn["subtransactions"] = subs
@@ -480,12 +487,13 @@ def enter_receipt(receipt: YnabReceipt) -> str:
             f"-> {memo!r}"
         )
 
-    # Build subtransactions — last item absorbs rounding; coupon, rewards, and tax are their own rows.
+    # Build subtransactions — last item absorbs rounding; shipping, coupon, rewards, and tax are their own rows.
     tax_millis = -int(round(receipt.tax * 1000)) if receipt.tax > 0 else 0
+    shipping_millis = -int(round(receipt.shipping * 1000)) if receipt.shipping > 0 else 0
     coupon_millis = int(round(receipt.coupon * 1000)) if receipt.coupon > 0 else 0
     rewards_millis = int(round(receipt.rewards * 1000)) if receipt.rewards > 0 else 0
-    # items at discounted prices sum to: total + coupon + rewards - tax
-    item_total_millis = total_millis - coupon_millis - rewards_millis - tax_millis
+    # items at discounted prices sum to: total + coupon + rewards - tax - shipping
+    item_total_millis = total_millis - coupon_millis - rewards_millis - tax_millis - shipping_millis
     subs = []
     allocated = 0
     for i, item in enumerate(receipt.line_items):
@@ -499,6 +507,8 @@ def enter_receipt(receipt: YnabReceipt) -> str:
         subs.append({"amount": coupon_millis, "memo": receipt.coupon_memo})
     if rewards_millis:
         subs.append({"amount": rewards_millis, "memo": receipt.rewards_memo})
+    if shipping_millis:
+        subs.append({"amount": shipping_millis, "memo": "Shipping"})
     if tax_millis:
         subs.append({"amount": tax_millis, "memo": "Tax"})
 
@@ -513,6 +523,8 @@ def enter_receipt(receipt: YnabReceipt) -> str:
         item_names += f", {receipt.coupon_memo} (+${receipt.coupon:.2f})"
     if rewards_millis:
         item_names += f", {receipt.rewards_memo} (+${receipt.rewards:.2f})"
+    if shipping_millis:
+        item_names += f", Shipping (${receipt.shipping:.2f})"
     if tax_millis:
         item_names += f", Tax (${receipt.tax:.2f})"
     return (
