@@ -159,14 +159,23 @@ def _process_message(msg: Message) -> list[str]:
                         proof.write_bytes(data)
                         try:
                             for receipt in ynab.parse_image_multi(proof):
-                                results.append(ynab.enter_receipt(receipt))
+                                msg_text = ynab.enter_receipt(receipt)
+                                if msg_text.startswith("enter_receipt: no YNAB transaction found"):
+                                    raise RuntimeError(msg_text)
+                                results.append(msg_text)
                         except Exception as exc:  # noqa: BLE001
                             results.append(f"YNAB ERROR (image {i}): {type(exc).__name__}: {exc}")
                     return results
                 elif html:
-                    return [ynab.enter_receipt(ynab.parse_body(html))]
+                    result = ynab.enter_receipt(ynab.parse_body(html))
+                    if result.startswith("enter_receipt: no YNAB transaction found"):
+                        raise RuntimeError(result)
+                    return [result]
                 elif plain_remainder:
-                    return [ynab.enter_receipt(ynab.parse_body(plain_remainder))]
+                    result = ynab.enter_receipt(ynab.parse_body(plain_remainder))
+                    if result.startswith("enter_receipt: no YNAB transaction found"):
+                        raise RuntimeError(result)
+                    return [result]
                 else:
                     return [f"directive found but no receipt content from {sender!r}"]
         except Exception as exc:  # noqa: BLE001
