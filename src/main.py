@@ -14,6 +14,7 @@ from pathlib import Path
 
 from . import amazon_enrich, config, email_ingest, ezpass_import, notify, paypal_import, pipeline, queue_store, sheet
 from .parse_receipt import parse_image
+from .retailers import MERCHANT_BLACKLIST
 from .submit_rebate import RebateInput, submit
 
 
@@ -78,6 +79,14 @@ def run_submit(auto: bool, dry_run: bool, limit: int | None = None) -> list[dict
             results.append({"merchant": merchant, "source": r.get("source", ""),
                             "status": "error", "msg": "image file missing"})
             continue
+        if merchant in MERCHANT_BLACKLIST:
+            msg = f"merchant {merchant!r} is on the blacklist — skipped"
+            queue_store.update_status(r["id"], "needs_review", msg)
+            print(f"  {r['id']}: {msg}")
+            results.append({"merchant": merchant, "source": r.get("source", ""),
+                            "status": "needs_review", "msg": msg})
+            continue
+
         print(f"\n=== {merchant} | {r['purchase_date']} | ${r['amount']} ===")
         data = RebateInput(
             merchant=merchant,

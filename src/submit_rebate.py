@@ -64,13 +64,31 @@ def _select_rebate_type(page: Page, rebate_type: str) -> None:
 
 def _fill_order_info(page: Page, data: RebateInput) -> None:
     # Retailer is a typeahead autocomplete; the server only accepts a value chosen from
-    # its suggestion list, so type the name and select the first suggestion.
+    # its suggestion list. We click the suggestion whose text matches data.merchant
+    # rather than blindly taking the first result, which may be a different retailer.
     page.click("#RetailerName")
     page.fill("#RetailerName", "")
     page.type("#RetailerName", data.merchant, delay=60)
     page.wait_for_selector(".tt-suggestion.tt-selectable", timeout=8000)
-    page.keyboard.press("ArrowDown")
-    page.keyboard.press("Enter")
+
+    suggestions = page.locator(".tt-suggestion.tt-selectable")
+    target = data.merchant.strip().lower()
+    # Try exact match first, then "contains" as fallback.
+    matched_idx: int | None = None
+    for strategy in ("exact", "contains"):
+        for i in range(suggestions.count()):
+            text = suggestions.nth(i).inner_text().strip().lower()
+            if (strategy == "exact" and text == target) or (strategy == "contains" and target in text):
+                matched_idx = i
+                break
+        if matched_idx is not None:
+            break
+    if matched_idx is None:
+        visible = [suggestions.nth(i).inner_text().strip() for i in range(suggestions.count())]
+        raise RuntimeError(
+            f"Retailer {data.merchant!r} not found in typeahead suggestions: {visible}"
+        )
+    suggestions.nth(matched_idx).click()
 
     if data.order_number:
         page.fill("#OrderNumber", data.order_number)

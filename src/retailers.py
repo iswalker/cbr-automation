@@ -8,6 +8,12 @@ from rapidfuzz import fuzz, process, utils
 
 from . import config
 
+# Merchants that must never be auto-submitted to CBR, regardless of match score.
+# Add entries here (exact canonical name as it appears in Retailers.csv).
+MERCHANT_BLACKLIST: frozenset[str] = frozenset({
+    "Total Diabetes Supply",
+})
+
 
 @lru_cache(maxsize=1)
 def load_retailers() -> list[str]:
