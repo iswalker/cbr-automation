@@ -157,33 +157,51 @@ def _process_message(msg: Message) -> list[str]:
                 return [ynab.post_transaction(receipt, directive_value)]
             else:  # enter_receipt — parse each image (which may contain multiple receipts)
                 date_override = directive_value  # "M/D[/YY]" from memo, or None
+                # "submit CBR rebate" anywhere on the directive line also queues a CBR submission.
+                first_line = plain.splitlines()[0] if plain else ""
+                submit_cbr = bool(re.search(r'\bsubmit\s+cbr\s+rebate\b', first_line, re.IGNORECASE))
+                results = []
+                not_found: list[str] = []
                 if images:
-                    results = []
                     for i, (ext, data) in enumerate(images):
                         proof = config.INBOX_DIR / f"{stamp}-{slug}-{i}{ext}"
                         proof.write_bytes(data)
                         try:
                             for receipt in ynab.parse_image_multi(proof):
                                 msg_text = ynab.enter_receipt(receipt, date_override=date_override)
-                                if msg_text.startswith("enter_receipt: no YNAB transaction found"):
-                                    raise RuntimeError(msg_text)
                                 results.append(msg_text)
+                                if msg_text.startswith("enter_receipt: no YNAB transaction found"):
+                                    not_found.append(msg_text)
                         except Exception as exc:  # noqa: BLE001
                             results.append(f"YNAB ERROR (image {i}): {type(exc).__name__}: {exc}")
-                    return results
+                        if submit_cbr and not not_found:
+                            parsed_cbr = parse_image(proof)
+                            row = pipeline.enqueue(proof, parsed_cbr, source, email_id=message_id)
+                            flag = "" if row["status"] == "pending" else "  <-- REVIEW"
+                            results.append(
+                                f"CBR queued: {row['merchant_matched'] or row['merchant_raw']}"
+                                f" ${row['amount']} -> {row['status']}{flag}"
+                            )
                 elif html:
                     result = ynab.enter_receipt(ynab.parse_body(html), date_override=date_override)
+                    results.append(result)
                     if result.startswith("enter_receipt: no YNAB transaction found"):
-                        raise RuntimeError(result)
-                    return [result]
+                        not_found.append(result)
                 elif plain_remainder:
                     result = ynab.enter_receipt(ynab.parse_body(plain_remainder), date_override=date_override)
+                    results.append(result)
                     if result.startswith("enter_receipt: no YNAB transaction found"):
-                        raise RuntimeError(result)
-                    return [result]
+                        not_found.append(result)
                 else:
                     return [f"directive found but no receipt content from {sender!r}"]
+                # Raise so fetch() leaves the email unread for retry next run.
+                if not_found:
+                    raise RuntimeError(not_found[0])
+                return results
         except Exception as exc:  # noqa: BLE001
+            # Re-raise "not found" so fetch() leaves the email unread for retry.
+            if isinstance(exc, RuntimeError) and str(exc).startswith("enter_receipt: no YNAB transaction found"):
+                raise
             return [f"YNAB ERROR: {type(exc).__name__}: {exc}"]
 
     # CBR path (unchanged).
