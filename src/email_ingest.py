@@ -24,7 +24,10 @@ from .parse_receipt import parse_image, parse_text
 IMAGE_MIME_PREFIX = "image/"
 
 _ROUTE_RE = re.compile(r"^route\s+to\s+(.+)", re.IGNORECASE)
-_ENTER_RECEIPT_RE = re.compile(r"^enter\s+receipt", re.IGNORECASE)
+# Optional date between "enter" and "receipt": "Enter 6/16 receipt..." or "Enter receipt..."
+_ENTER_RECEIPT_RE = re.compile(
+    r"^enter\s+(?:(\d{1,2}/\d{1,2}(?:/\d{2,4})?)\s+)?receipt", re.IGNORECASE
+)
 
 
 def _decode(value: str | None) -> str:
@@ -96,7 +99,7 @@ def _extract_directive(plain: str) -> tuple[str, str | None, str]:
 
     Returns (kind, value, remainder) where kind is:
       'route'         - "Route to <hint>", value is the routing hint
-      'enter_receipt' - "Enter receipt", value is None
+      'enter_receipt' - "Enter [M/D[/YY]] receipt...", value is the date string or None
       ''              - no directive, remainder is the full original text
     """
     lines = plain.splitlines()
@@ -107,8 +110,9 @@ def _extract_directive(plain: str) -> tuple[str, str | None, str]:
         m = _ROUTE_RE.match(stripped)
         if m:
             return "route", m.group(1).strip(), "\n".join(lines[i + 1:]).strip()
-        if _ENTER_RECEIPT_RE.match(stripped):
-            return "enter_receipt", None, "\n".join(lines[i + 1:]).strip()
+        m2 = _ENTER_RECEIPT_RE.match(stripped)
+        if m2:
+            return "enter_receipt", m2.group(1), "\n".join(lines[i + 1:]).strip()
         break
     return "", None, plain
 
@@ -152,6 +156,7 @@ def _process_message(msg: Message) -> list[str]:
                     return [f"directive found but no receipt content from {sender!r}"]
                 return [ynab.post_transaction(receipt, directive_value)]
             else:  # enter_receipt — parse each image (which may contain multiple receipts)
+                date_override = directive_value  # "M/D[/YY]" from memo, or None
                 if images:
                     results = []
                     for i, (ext, data) in enumerate(images):
@@ -159,7 +164,7 @@ def _process_message(msg: Message) -> list[str]:
                         proof.write_bytes(data)
                         try:
                             for receipt in ynab.parse_image_multi(proof):
-                                msg_text = ynab.enter_receipt(receipt)
+                                msg_text = ynab.enter_receipt(receipt, date_override=date_override)
                                 if msg_text.startswith("enter_receipt: no YNAB transaction found"):
                                     raise RuntimeError(msg_text)
                                 results.append(msg_text)
@@ -167,12 +172,12 @@ def _process_message(msg: Message) -> list[str]:
                             results.append(f"YNAB ERROR (image {i}): {type(exc).__name__}: {exc}")
                     return results
                 elif html:
-                    result = ynab.enter_receipt(ynab.parse_body(html))
+                    result = ynab.enter_receipt(ynab.parse_body(html), date_override=date_override)
                     if result.startswith("enter_receipt: no YNAB transaction found"):
                         raise RuntimeError(result)
                     return [result]
                 elif plain_remainder:
-                    result = ynab.enter_receipt(ynab.parse_body(plain_remainder))
+                    result = ynab.enter_receipt(ynab.parse_body(plain_remainder), date_override=date_override)
                     if result.startswith("enter_receipt: no YNAB transaction found"):
                         raise RuntimeError(result)
                     return [result]

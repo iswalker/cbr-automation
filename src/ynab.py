@@ -315,6 +315,19 @@ def _to_ynab_date(purchase_date: str) -> str:
         return datetime.today().strftime("%Y-%m-%d")
 
 
+def _parse_date_override(raw: str) -> str:
+    """Parse M/D, M/D/YY, or M/D/YYYY from a memo date hint into YYYY-MM-DD."""
+    parts = raw.strip().split("/")
+    month, day = int(parts[0]), int(parts[1])
+    if len(parts) >= 3:
+        year = int(parts[2])
+        if year < 100:
+            year += 2000
+    else:
+        year = datetime.now().year
+    return f"{year}-{month:02d}-{day:02d}"
+
+
 def _tier_accounts(accounts: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
     """Split accounts into (credit, cash, tracking) tiers."""
     credit, cash, tracking = [], [], []
@@ -404,22 +417,26 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
     )
 
 
-def enter_receipt(receipt: YnabReceipt) -> str:
+def enter_receipt(receipt: YnabReceipt, date_override: str | None = None) -> str:
     """Find an existing YNAB transaction matching this receipt and split it into subtransactions.
 
     Matches on: date ±4 days, exact amount (milliunits), fuzzy merchant name.
-    Eligible transactions must have no category OR no flag set (i.e. not yet categorised/reviewed).
+    date_override: optional "M/D[/YY[YY]]" string from the email memo that takes priority
+                   over the OCR-parsed date on the receipt.
     Sets flag_color='blue' on the updated transaction to mark it as processed.
     """
     if not receipt.line_items:
         return f"enter_receipt: no line items parsed from receipt for {receipt.merchant!r}"
 
     budget = _budget_id()
-    iso_date = _to_ynab_date(receipt.purchase_date)
+    if date_override:
+        iso_date = _parse_date_override(date_override)
+    else:
+        iso_date = _to_ynab_date(receipt.purchase_date)
     try:
         center = datetime.strptime(iso_date, "%Y-%m-%d")
     except ValueError:
-        return f"enter_receipt: bad date {receipt.purchase_date!r}"
+        return f"enter_receipt: bad date {date_override or receipt.purchase_date!r}"
 
     since = (center - timedelta(days=4)).strftime("%Y-%m-%d")
     total_millis = -int(round(receipt.total * 1000))  # outflow = negative
