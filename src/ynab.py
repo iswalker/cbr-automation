@@ -235,7 +235,7 @@ def _parse_ynab_content(content: list[dict]) -> YnabReceipt:
         coupon=max(0.0, round(float(obj.get("coupon") or 0), 2)),
         coupon_memo=str(obj.get("coupon_memo") or "Discount").strip() or "Discount",
         rewards=max(0.0, round(float(obj.get("rewards") or 0), 2)),
-        rewards_memo=str(obj.get("rewards_memo") or "Rewards").strip() or "Rewards",
+        rewards_memo=config.env("YNAB_REWARDS_MEMO") or str(obj.get("rewards_memo") or "Rewards").strip() or "Rewards",
     )
 
 
@@ -303,7 +303,7 @@ def parse_image_multi(path: Path) -> list[YnabReceipt]:
             coupon=max(0.0, round(float(obj.get("coupon") or 0), 2)),
             coupon_memo=str(obj.get("coupon_memo") or "Discount").strip() or "Discount",
             rewards=max(0.0, round(float(obj.get("rewards") or 0), 2)),
-            rewards_memo=str(obj.get("rewards_memo") or "Rewards").strip() or "Rewards",
+            rewards_memo=config.env("YNAB_REWARDS_MEMO") or str(obj.get("rewards_memo") or "Rewards").strip() or "Rewards",
         ))
     return receipts
 
