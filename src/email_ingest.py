@@ -23,7 +23,7 @@ from .parse_receipt import parse_image, parse_text
 
 IMAGE_MIME_PREFIX = "image/"
 
-_ROUTE_RE = re.compile(r"^route\s+to\s+(.+)", re.IGNORECASE)
+_ROUTE_RE = re.compile(r"^(?:route|enter)\s+to\s+(.+)", re.IGNORECASE)
 # Optional date between "enter" and "receipt": "Enter 6/16 receipt..." or "Enter receipt..."
 _ENTER_RECEIPT_RE = re.compile(
     r"^enter\s+(?:(\d{1,2}/\d{1,2}(?:/\d{2,4})?)\s+)?receipt", re.IGNORECASE
@@ -98,7 +98,7 @@ def _extract_directive(plain: str) -> tuple[str, str | None, str]:
     """Parse the first non-empty line for a known directive.
 
     Returns (kind, value, remainder) where kind is:
-      'route'         - "Route to <hint>", value is the routing hint
+      'route'         - "Route to <hint>" or "Enter to <hint>", value is the routing hint
       'enter_receipt' - "Enter [M/D[/YY]] receipt...", value is the date string or None
       ''              - no directive, remainder is the full original text
     """
@@ -143,6 +143,8 @@ def _process_message(msg: Message) -> list[str]:
         from . import ynab  # lazy import keeps ynab optional when YNAB_API_KEY absent
         try:
             if directive == "route":
+                first_line = plain.splitlines()[0] if plain else ""
+                submit_cbr = bool(re.search(r'\bsubmit\s+cbr\b', first_line, re.IGNORECASE))
                 if images:
                     ext, data = images[0]
                     proof = config.INBOX_DIR / f"{stamp}-{slug}-0{ext}"
@@ -150,11 +152,22 @@ def _process_message(msg: Message) -> list[str]:
                     receipt = ynab.parse_image(proof)
                 elif html:
                     receipt = ynab.parse_body(html)
+                    proof = None
                 elif plain_remainder:
                     receipt = ynab.parse_body(plain_remainder)
+                    proof = None
                 else:
                     return [f"directive found but no receipt content from {sender!r}"]
-                return [ynab.post_transaction(receipt, directive_value)]
+                results = [ynab.post_transaction(receipt, directive_value)]
+                if submit_cbr and proof is not None:
+                    parsed_cbr = parse_image(proof)
+                    row = pipeline.enqueue(proof, parsed_cbr, source, email_id=message_id)
+                    flag = "" if row["status"] == "pending" else "  <-- REVIEW"
+                    results.append(
+                        f"CBR queued: {row['merchant_matched'] or row['merchant_raw']}"
+                        f" ${row['amount']} -> {row['status']}{flag}"
+                    )
+                return results
             else:  # enter_receipt — parse each image (which may contain multiple receipts)
                 date_override = directive_value  # "M/D[/YY]" from memo, or None
                 # "submit CBR rebate" anywhere on the directive line also queues a CBR submission.
