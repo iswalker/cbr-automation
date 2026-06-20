@@ -166,9 +166,15 @@ def setup_login() -> None:
     with sync_playwright() as pw:
         ctx = pw.chromium.launch_persistent_context(
             user_data_dir=profile_dir,
+            channel="chrome",
             headless=False,
+            args=["--disable-blink-features=AutomationControlled"],
+            ignore_default_args=["--enable-automation"],
         )
         page = ctx.new_page()
+        page.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+        )
         page.goto("https://www.amazon.com/", wait_until="load", timeout=30_000)
         # Poll until signed in (home page, not redirected to login).
         for _ in range(150):  # up to 5 min
@@ -220,8 +226,10 @@ def enrich(limit: int | None = None, dry_run: bool = False) -> list[str]:
     with sync_playwright() as pw:
         ctx = pw.chromium.launch_persistent_context(
             user_data_dir=profile_dir,
+            channel="chrome",
             headless=headless,
-            args=["--no-sandbox"],
+            args=["--disable-blink-features=AutomationControlled"],
+            ignore_default_args=["--enable-automation"],
         )
         page = ctx.new_page()
         try:
