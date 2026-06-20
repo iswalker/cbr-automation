@@ -51,16 +51,20 @@ def _screenshot_b64(page: Page) -> str:
     return base64.standard_b64encode(page.screenshot()).decode()
 
 
-def _vision(img_b64: str, prompt: str) -> str:
+def _vision(img_b64: str, prompt: str, extra_text: str = "") -> str:
     client = anthropic.Anthropic()
     model = config.env("OCR_MODEL", "claude-haiku-4-5")
+    content: list = [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_b64}},
+    ]
+    if extra_text:
+        content.append({"type": "text", "text": f"Page text (authoritative for item names and prices):\n\n{extra_text}\n\n---\n\n{prompt}"})
+    else:
+        content.append({"type": "text", "text": prompt})
     msg = client.messages.create(
         model=model,
         max_tokens=1024,
-        messages=[{"role": "user", "content": [
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_b64}},
-            {"type": "text", "text": prompt},
-        ]}],
+        messages=[{"role": "user", "content": content}],
     )
     return "".join(b.text for b in msg.content if b.type == "text").strip()
 
@@ -128,7 +132,53 @@ def _extract_order_details(page: Page, order_url: str, verbose: bool = False) ->
             "`python -m src.main enrich --setup` to log in again."
         )
     img_b64 = base64.standard_b64encode(page.screenshot(full_page=True)).decode()
-    raw = _vision(img_b64, _ORDER_PROMPT)
+    # Extract structured shipping-group text via JS so section boundaries are explicit.
+    try:
+        page_text: str = page.evaluate("""
+            () => {
+                const lines = [];
+
+                // Rewards Points deduction from Order Summary
+                const bodyText = document.body.innerText || '';
+                const rm = bodyText.match(/Rewards Points[^\\n]*\\n?[^\\n]*?-\\s*\\$([\\d.]+)/i)
+                           || bodyText.match(/-\\$([\\d.]+)[^\\n]*Rewards/i);
+                if (rm) lines.push('ORDER SUMMARY: Rewards Points -$' + rm[1]);
+
+                // Walk all visible text, inserting section markers at "Arriving"/"Delivered" headers
+                const walker = document.createTreeWalker(
+                    document.body, NodeFilter.SHOW_TEXT,
+                    { acceptNode(n) {
+                        let el = n.parentElement;
+                        while (el) {
+                            const tag = (el.tagName || '').toLowerCase();
+                            if (tag === 'script' || tag === 'style' || tag === 'noscript') return NodeFilter.FILTER_REJECT;
+                            el = el.parentElement;
+                        }
+                        return NodeFilter.FILTER_ACCEPT;
+                    }}
+                );
+                let lastHeader = '';
+                let node;
+                while ((node = walker.nextNode())) {
+                    const t = node.textContent.trim();
+                    if (!t) continue;
+                    if (/^(Arriving|Delivered|Preparing|Shipped)/i.test(t) && t.length < 80) {
+                        if (t !== lastHeader) {
+                            lines.push('\\n--- SHIPMENT SECTION: ' + t + ' ---');
+                            lastHeader = t;
+                        }
+                    } else {
+                        lines.push(t);
+                    }
+                }
+                return lines.join('\\n').slice(0, 15000);
+            }
+        """) or ""
+    except Exception:
+        page_text = ""
+    if verbose:
+        print(f"    Page text extracted: {len(page_text)} chars")
+    raw = _vision(img_b64, _ORDER_PROMPT, extra_text=page_text)
     if verbose:
         print(f"    Claude raw: {raw}")
     if raw.startswith("```"):
