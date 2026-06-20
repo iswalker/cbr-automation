@@ -22,10 +22,15 @@ _FIND_TXN_PROMPT = (
 _ORDER_PROMPT = """\
 This is an Amazon order details page. Return ONLY a JSON object:
 {
-  "items": [{"name": "short name", "price": 89.99}],
-  "rewards_discount": 7.06
+  "clusters": [
+    {"items": [{"name": "short name", "price": 13.99}]},
+    {"items": [{"name": "short name", "price": 31.99}, {"name": "short name", "price": 29.99}]}
+  ],
+  "rewards_discount": 0.77
 }
 Rules:
+- Group items by shipping section ("Arriving [date]", "Delivered", etc.). Each distinct
+  section header = one cluster. If all items share one section, return a single-element array.
 - name: core product name, 3-5 words max. Strip ALL of:
     • specs, dimensions, quantities, unit counts (e.g. "120ct", "500mg", "3-pack")
     • sold-by / brand suffixes and footnotes
@@ -36,7 +41,7 @@ Rules:
        "TUDCA Capsules" -> "TUDCA"
 - price: the item's line price as a positive decimal.
 - rewards_discount: a Rewards Points line item that REDUCES the grand total (shown as a negative
-  amount like "-$7.06" in the Order Summary section). Do NOT count future cashback, credit card
+  amount like "-$0.77" in the Order Summary section). Do NOT count future cashback, credit card
   rewards earned, "Earns X% back" text, or Subscribe & Save discounts — only an explicit
   "Rewards Points" deduction in the order total. Set to null if no such deduction appears.
 """
@@ -109,7 +114,10 @@ def _find_order_url(page: Page, amount_dollars: float) -> str | None:
 
 
 def _extract_order_details(page: Page, order_url: str, verbose: bool = False) -> dict:
-    """Navigate to the order page and extract items + rewards discount via Claude vision."""
+    """Navigate to the order page and extract clusters + rewards discount via Claude vision.
+
+    Returns {"clusters": [{"items": [{"name", "price"}]}], "rewards_discount": float|None}.
+    """
     if verbose:
         print(f"    order URL: {order_url}")
     page.goto(order_url, wait_until="load", timeout=60_000)
@@ -130,7 +138,45 @@ def _extract_order_details(page: Page, order_url: str, verbose: bool = False) ->
     start, end = raw.find("{"), raw.rfind("}")
     if start == -1:
         raise ValueError(f"No JSON from Claude: {raw!r}")
-    return json.loads(raw[start:end + 1])
+    obj = json.loads(raw[start:end + 1])
+    # Normalise legacy flat-items format to clusters.
+    if "items" in obj and "clusters" not in obj:
+        obj = {"clusters": [{"items": obj["items"]}], "rewards_discount": obj.get("rewards_discount")}
+    return obj
+
+
+def _match_cluster(clusters: list[dict], rewards: float, target_millis: int) -> tuple[list[dict], float]:
+    """Return (items, rewards_used) for the cluster that matches target_millis.
+
+    Tries each cluster alone without rewards, then with rewards applied.
+    Falls back to all clusters combined if no single cluster matches.
+    """
+    _TOL = 2  # allow ±$0.002 for floating-point drift
+
+    def _cluster_millis(items: list[dict]) -> int:
+        return -int(round(sum(i["price"] for i in items) * 1000))
+
+    rewards_millis = int(round(rewards * 1000)) if rewards else 0
+
+    # Single-cluster match: try without rewards first, then with.
+    for use_rewards in (False, True):
+        for cluster in clusters:
+            items = cluster.get("items") or []
+            base = _cluster_millis(items)
+            total = base + (rewards_millis if use_rewards else 0)
+            if abs(total - target_millis) <= _TOL:
+                return items, (rewards if use_rewards else 0.0)
+
+    # Multi-cluster fallback: all items combined, with/without rewards.
+    all_items = [item for c in clusters for item in (c.get("items") or [])]
+    for use_rewards in (False, True):
+        base = _cluster_millis(all_items)
+        total = base + (rewards_millis if use_rewards else 0)
+        if abs(total - target_millis) <= _TOL:
+            return all_items, (rewards if use_rewards else 0.0)
+
+    # No match — return everything without rewards as best guess.
+    return all_items, 0.0
 
 
 def _build_subtransactions(items: list[dict], rewards: float, total_millis: int) -> list[dict]:
@@ -243,14 +289,17 @@ def enrich(limit: int | None = None, dry_run: bool = False) -> list[str]:
                         continue
 
                     details = _extract_order_details(page, order_url, verbose=dry_run)
-                    items = details.get("items") or []
-                    rewards = abs(float(details.get("rewards_discount") or 0))
+                    clusters = details.get("clusters") or []
+                    rewards_total = abs(float(details.get("rewards_discount") or 0))
 
-                    if not items:
+                    all_items = [item for c in clusters for item in (c.get("items") or [])]
+                    if not all_items:
                         results.append(f"${amount_dollars:.2f}: Claude returned no items")
                         continue
 
                     total_millis = txn["amount"]
+                    items, rewards = _match_cluster(clusters, rewards_total, total_millis)
+
                     update: dict = {
                         "account_id": txn["account_id"],
                         "date": txn["date"],
