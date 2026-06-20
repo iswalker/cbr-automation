@@ -125,6 +125,13 @@ def cmd_submit(args) -> None:
     run_submit(auto=args.auto, dry_run=args.dry_run, limit=args.limit)
 
 
+def cmd_returns(_args) -> None:
+    """Manually sync the pending-returns placeholder in YNAB."""
+    from . import ynab
+    line = ynab.sync_returns_placeholder()
+    print(line)
+
+
 def cmd_enrich(args) -> None:
     if args.setup:
         amazon_enrich.setup_login()
@@ -217,6 +224,15 @@ def cmd_daily(_args) -> None:
         except Exception as exc:  # noqa: BLE001
             troubles.append(f"amazon-enrich FAILED: {type(exc).__name__}: {exc}")
 
+    # Sync the pending-returns placeholder so YNAB reflects current return queue.
+    if config.env("YNAB_API_KEY") and config.env("YNAB_RETURNS_ACCOUNT"):
+        try:
+            from . import ynab as _ynab
+            line = _ynab.sync_returns_placeholder()
+            print(f"  [returns] {line}")
+        except Exception as exc:  # noqa: BLE001
+            troubles.append(f"returns-placeholder FAILED: {type(exc).__name__}: {exc}")
+
     if troubles:
         body = ("The nightly CBR rebate run flagged the following items:\n\n"
                 + "\n".join(f"- {t}" for t in troubles)
@@ -239,6 +255,7 @@ def main(argv=None) -> int:
     s.add_argument("--limit", type=int, default=None, help="submit at most N pending rows")
     s.set_defaults(func=cmd_submit)
     sub.add_parser("daily", help="nightly job: fetch-email + auto-submit + email on troubles").set_defaults(func=cmd_daily)
+    sub.add_parser("returns", help="sync pending-returns YNAB placeholder").set_defaults(func=cmd_returns)
     s = sub.add_parser("ezpass", help="import EZ-Pass DE toll transactions into YNAB")
     s.add_argument("--account", default="", help="YNAB account ID (or set EZPASS_ACCOUNT_ID in .env)")
     s.add_argument("--dry-run", action="store_true")

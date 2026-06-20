@@ -548,3 +548,113 @@ def enter_receipt(receipt: YnabReceipt, date_override: str | None = None) -> str
         f"enter_receipt: split {payee_display!r} ${receipt.total:.2f} on {best['date']} "
         f"into {len(subs)} subtxns [{item_names}]"
     )
+
+
+# ---------------------------------------------------------------------------
+# Returns placeholder sync
+# ---------------------------------------------------------------------------
+
+_RETURNS_PLACEHOLDER_MEMO = "Pending Returns"
+
+
+def sync_returns_placeholder() -> str:
+    """Upsert a single inflow transaction in the returns account whose amount
+    equals the absolute net outflow sitting in the configured return categories.
+
+    This lets YNAB show a counterbalancing inflow while merchandise is in-flight
+    for return. The placeholder adjusts automatically as items are processed
+    (i.e. recategorised out of the return categories).
+
+    Returns a one-line summary string.
+    """
+    budget = _budget_id()
+
+    # --- Config ---------------------------------------------------------------
+    account_hint = config.env("YNAB_RETURNS_ACCOUNT", "Planned~")
+    cat_names_raw = config.env(
+        "YNAB_RETURN_CATEGORIES",
+        "Create Return ~,Pack & Drop Off ~,Expected to Clear ~",
+    )
+    return_cat_names = {n.strip() for n in cat_names_raw.split(",")}
+
+    # --- Resolve account -------------------------------------------------------
+    planned = next(
+        (a for a in _active_accounts() if account_hint.lower() in a["name"].lower()),
+        None,
+    )
+    if not planned:
+        raise RuntimeError(f"YNAB account matching {account_hint!r} not found")
+
+    # --- Resolve return category IDs ------------------------------------------
+    groups = _api("GET", f"/budgets/{budget}/categories")["data"]["category_groups"]
+    all_cats = [c for g in groups for c in g["categories"] if not c.get("deleted")]
+
+    return_cat_ids: set[str] = set()
+    for c in all_cats:
+        # strip both sides to handle "Create Return ~" vs "Create Return~" variants
+        if c["name"].strip().rstrip("~").rstrip().rstrip("~") in {n.strip().rstrip("~").rstrip() for n in return_cat_names} \
+                or c["name"].strip() in return_cat_names:
+            return_cat_ids.add(c["id"])
+
+    if not return_cat_ids:
+        raise RuntimeError(
+            f"No YNAB categories matched {sorted(return_cat_names)}. "
+            "Check YNAB_RETURN_CATEGORIES in config/.env."
+        )
+
+    # --- Inflow: Ready to Assign category ID ----------------------------------
+    rta_cat = next((c for c in all_cats if c["name"] == "Inflow: Ready to Assign"), None)
+
+    # --- Sum pending return amounts -------------------------------------------
+    all_txns = _api("GET", f"/budgets/{budget}/transactions")["data"]["transactions"]
+    pending_millis = sum(
+        t["amount"] for t in all_txns
+        if t.get("category_id") in return_cat_ids and not t.get("deleted")
+    )
+    # pending_millis is net outflow (≤ 0 in the normal case); placeholder inflow = absolute value.
+    placeholder_millis = max(0, -pending_millis)
+
+    # --- Find existing placeholder in the returns account ---------------------
+    planned_txns = _api(
+        "GET", f"/budgets/{budget}/transactions?account_id={planned['id']}"
+    )["data"]["transactions"]
+    placeholder = next(
+        (t for t in planned_txns
+         if not t.get("deleted") and t.get("memo") == _RETURNS_PLACEHOLDER_MEMO),
+        None,
+    )
+
+    # --- Build the transaction body -------------------------------------------
+    txn_body: dict = {
+        "account_id": planned["id"],
+        "date": datetime.today().strftime("%Y-%m-%d"),
+        "amount": placeholder_millis,
+        "cleared": "cleared",
+        "approved": True,
+        "memo": _RETURNS_PLACEHOLDER_MEMO,
+    }
+    if rta_cat:
+        txn_body["category_id"] = rta_cat["id"]
+
+    # --- Create or update -----------------------------------------------------
+    if placeholder:
+        if placeholder["amount"] == placeholder_millis:
+            return (
+                f"returns-placeholder: no change (${placeholder_millis / 1000:.2f})"
+            )
+        if placeholder.get("payee_id"):
+            txn_body["payee_id"] = placeholder["payee_id"]
+        elif placeholder.get("payee_name"):
+            txn_body["payee_name"] = placeholder["payee_name"]
+        _api(
+            "PUT",
+            f"/budgets/{budget}/transactions/{placeholder['id']}",
+            {"transaction": txn_body},
+        )
+        old = placeholder["amount"] / 1000
+        new = placeholder_millis / 1000
+        return f"returns-placeholder: updated ${old:.2f} → ${new:.2f}"
+    else:
+        txn_body["payee_name"] = "Returns Offset"
+        _api("POST", f"/budgets/{budget}/transactions", {"transaction": txn_body})
+        return f"returns-placeholder: created ${placeholder_millis / 1000:.2f}"
