@@ -73,6 +73,13 @@ def already_queued(image_path: Path) -> bool:
     return any(r.get("image_path") == target for r in _read_all())
 
 
+def email_already_queued(message_id: str) -> bool:
+    """Return True if any queue row (any status) already has this Message-ID."""
+    if not message_id:
+        return False
+    return any(r.get("email_id") == message_id for r in _read_all())
+
+
 def update_status(row_id: str, status: str, message: str = "", submitted: bool = False) -> None:
     rows = _read_all()
     for r in rows:

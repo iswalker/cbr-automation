@@ -18,7 +18,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-from . import config, pipeline
+from . import config, pipeline, queue_store
 from .parse_receipt import parse_image, parse_text
 
 IMAGE_MIME_PREFIX = "image/"
@@ -285,6 +285,11 @@ def fetch() -> None:
                         conn.uid("MOVE", uid_match.group(1), f'"{all_mail}"')
                 conn.store(num, "+FLAGS", "\\Seen")
                 print("    [ignored] subject matched ignore list — archived")
+                continue
+            message_id = (msg.get("Message-ID") or "").strip()
+            if message_id and queue_store.email_already_queued(message_id):
+                conn.store(num, "+FLAGS", "\\Seen")
+                print("    [skip] already in queue — marking read")
                 continue
             try:
                 for line in _process_message(msg):
