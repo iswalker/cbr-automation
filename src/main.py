@@ -168,6 +168,13 @@ def cmd_paypal(args) -> None:
         print(f"  {line}")
 
 
+def cmd_rewards(args) -> None:
+    """Manually redeem PayPal Rewards points as cash (if above threshold)."""
+    lines = paypal_import.redeem_rewards(dry_run=getattr(args, "dry_run", False))
+    for line in lines:
+        print(f"  {line}")
+
+
 def cmd_daily(_args) -> None:
     """Unattended nightly run: fetch new emails, auto-submit confident rows, and email
     a summary to NOTIFY_EMAIL if anything needs attention."""
@@ -212,6 +219,16 @@ def cmd_daily(_args) -> None:
                     troubles.append(f"paypal-import: {line}")
         except Exception as exc:  # noqa: BLE001
             troubles.append(f"paypal-import FAILED: {type(exc).__name__}: {exc}")
+
+    # Redeem PayPal Rewards points as cash if above threshold.
+    if config.env("PAYPAL_PROFILE_DIR") and config.env("PAYPAL_ACCOUNT_ID"):
+        try:
+            for line in paypal_import.redeem_rewards():
+                print(f"  [paypal-rewards] {line}")
+                if "ERROR" in line:
+                    troubles.append(f"paypal-rewards: {line}")
+        except Exception as exc:  # noqa: BLE001
+            troubles.append(f"paypal-rewards FAILED: {type(exc).__name__}: {exc}")
 
     # Run Amazon enrich after PayPal import so any Amazon transactions imported this run
     # are enriched in the same daily job rather than waiting until the next day.
@@ -267,6 +284,9 @@ def main(argv=None) -> int:
     s.add_argument("--since", default="", metavar="YYYY-MM-DD", help="only import transactions after this date")
     s.add_argument("--setup", action="store_true", help="open Chrome to log in to PayPal")
     s.set_defaults(func=cmd_paypal)
+    s = sub.add_parser("rewards", help="redeem PayPal Rewards points as cash (if above threshold)")
+    s.add_argument("--dry-run", action="store_true", help="check balance but do not redeem")
+    s.set_defaults(func=cmd_rewards)
     s = sub.add_parser("enrich", help="enrich Amazon YNAB transactions with order line items")
     s.add_argument("--limit", type=int, default=None, help="process at most N transactions")
     s.add_argument("--dry-run", action="store_true", help="fetch details but do not update YNAB")

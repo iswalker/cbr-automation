@@ -14,6 +14,7 @@ from . import config
 from . import ynab as _ynab
 
 PAYPAL_ACTIVITIES_URL = "https://www.paypal.com/myaccount/activities"
+PAYPAL_REWARDS_URL = "https://www.paypal.com/myaccount/rewards"
 
 _PAYEE_THRESHOLD = 75  # minimum WRatio score to accept a payee match
 
@@ -329,6 +330,180 @@ def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[
     if not results:
         return ["All PayPal transactions already in YNAB."]
     return results
+
+
+def redeem_rewards(dry_run: bool = False) -> list[str]:
+    """Check PayPal rewards balance; if above PAYPAL_REWARDS_THRESHOLD redeem as cash
+    and record an inflow YNAB transaction.
+
+    Steps on the rewards page:
+      Redeem -> Cash back -> enter points -> Redeem
+    """
+    account_id = config.env("PAYPAL_ACCOUNT_ID", "")
+    category_id = config.env("PAYPAL_REWARDS_CATEGORY_ID", "")
+    threshold = float(config.env("PAYPAL_REWARDS_THRESHOLD", "30"))
+    memo = config.env("PAYPAL_REWARDS_MEMO", "#product")
+
+    if not account_id:
+        return ["paypal-rewards: PAYPAL_ACCOUNT_ID not set — skipped"]
+
+    with sync_playwright() as pw:
+        ctx = _launch_ctx(pw)
+        page = ctx.new_page()
+        page.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+        )
+        try:
+            page.goto(PAYPAL_REWARDS_URL, wait_until="load", timeout=60_000)
+            time.sleep(4)
+
+            if any(p in page.url.lower() for p in _LOGIN_PATTERNS):
+                print("  PayPal session expired — attempting auto-login...")
+                _auto_login(page)
+                page.goto(PAYPAL_REWARDS_URL, wait_until="load", timeout=60_000)
+                time.sleep(4)
+
+            # --- Read points balance ------------------------------------------
+            text = page.inner_text("body")
+            pts_match = re.search(r'([\d,]+)\s+points?', text, re.IGNORECASE)
+            if not pts_match:
+                return ["paypal-rewards: could not find points balance on page"]
+
+            points = int(pts_match.group(1).replace(",", ""))
+            dollars = round(points / 100.0, 2)
+
+            if dollars <= threshold:
+                return [
+                    f"paypal-rewards: {points:,} pts (${dollars:.2f}) "
+                    f"at or below ${threshold:.2f} threshold — skipped"
+                ]
+
+            if dry_run:
+                return [
+                    f"paypal-rewards: {points:,} pts (${dollars:.2f}) "
+                    f"would be redeemed [dry-run]"
+                ]
+
+            # Wait for the SPA to finish rendering before interacting.
+            try:
+                page.wait_for_load_state("networkidle", timeout=15_000)
+            except Exception:
+                pass
+            time.sleep(2)
+
+            # Use vision at each step so we aren't brittle against UI changes.
+            import base64
+            import anthropic as _anthropic
+
+            def _screenshot_b64() -> str:
+                return base64.standard_b64encode(page.screenshot()).decode()
+
+            def _ask_vision(prompt: str) -> str:
+                client = _anthropic.Anthropic()
+                msg = client.messages.create(
+                    model=config.env("OCR_MODEL", "claude-haiku-4-5"),
+                    max_tokens=512,
+                    messages=[{"role": "user", "content": [
+                        {"type": "image", "source": {
+                            "type": "base64", "media_type": "image/png",
+                            "data": _screenshot_b64(),
+                        }},
+                        {"type": "text", "text": prompt},
+                    ]}],
+                )
+                return "".join(b.text for b in msg.content if b.type == "text").strip()
+
+            # --- Step 1: click "Redeem" ---------------------------------------
+            try:
+                redeem_btn = page.get_by_role("button", name=re.compile(r"^redeem$", re.IGNORECASE))
+                redeem_btn.first.wait_for(state="visible", timeout=10_000)
+                redeem_btn.first.click()
+            except Exception:
+                # Try any clickable element with "redeem" text
+                page.locator("text=Redeem").first.click()
+            time.sleep(3)
+
+            # --- Step 2: click "Cash back" option -----------------------------
+            try:
+                cb = page.get_by_text(re.compile(r"cash\s*back", re.IGNORECASE))
+                cb.first.wait_for(state="visible", timeout=8_000)
+                cb.first.click()
+            except Exception:
+                vision_hint = _ask_vision(
+                    "Look at this PayPal rewards redemption screen. "
+                    "What is the exact text of the button or option I should click to select 'Cash back'? "
+                    "Reply with ONLY the exact button text, nothing else."
+                )
+                if vision_hint:
+                    page.get_by_text(re.compile(re.escape(vision_hint), re.IGNORECASE)).first.click()
+                else:
+                    return [
+                        f"paypal-rewards: found {points:,} pts (${dollars:.2f}) but "
+                        f"could not find Cash back option — redeem manually"
+                    ]
+            time.sleep(3)
+
+            # --- Step 3: fill in the points amount ----------------------------
+            inp = None
+            for sel in (
+                "input[type='number']",
+                "input[type='text']",
+                "input[type='tel']",
+                "input:not([type='hidden']):not([type='checkbox']):not([type='radio'])",
+            ):
+                try:
+                    loc = page.locator(sel).first
+                    loc.wait_for(state="visible", timeout=5_000)
+                    inp = loc
+                    break
+                except Exception:
+                    continue
+            if inp is None:
+                return [
+                    f"paypal-rewards: found {points:,} pts (${dollars:.2f}) but "
+                    f"could not locate points input field — redeem manually at "
+                    f"{PAYPAL_REWARDS_URL}"
+                ]
+            inp.click()
+            inp.fill(str(points))
+            time.sleep(1)
+
+            # --- Step 4: confirm Redeem ---------------------------------------
+            confirm_btns = page.get_by_role("button", name=re.compile(r"redeem", re.IGNORECASE))
+            confirm_btns.last.click()
+            time.sleep(5)
+
+            # Verify: the balance should now show 0 or a success/confirmation message.
+            page_after = page.inner_text("body")
+            success_signals = ["success", "redeemed", "cash back added", "0 points", "thank you"]
+            confirmed = any(s in page_after.lower() for s in success_signals)
+            if not confirmed:
+                return [
+                    f"paypal-rewards: redeemed {points:,} pts (${dollars:.2f}) "
+                    f"— confirmation unclear, check PayPal manually"
+                ]
+
+        finally:
+            ctx.close()
+
+    # --- Post YNAB inflow transaction -----------------------------------------
+    budget = _ynab._budget_id()
+    amount_millis = int(round(dollars * 1000))
+    txn: dict = {
+        "account_id": account_id,
+        "date": datetime.today().strftime("%Y-%m-%d"),
+        "amount": amount_millis,
+        "cleared": "cleared",
+        "approved": True,
+        "flag_color": "blue",
+        "memo": memo,
+        "payee_id": "d1ca0191-f54d-474c-a6bf-2870e57f5e4d",  # PayPal payee
+    }
+    if category_id:
+        txn["category_id"] = category_id
+    _ynab._api("POST", f"/budgets/{budget}/transactions", {"transaction": txn})
+
+    return [f"paypal-rewards: redeemed {points:,} pts -> +${dollars:.2f} YNAB inflow created"]
 
 
 def setup_login() -> None:
