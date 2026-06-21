@@ -172,6 +172,7 @@ def _process_message(msg: Message) -> list[str]:
                         f"CBR queued: {row['merchant_matched'] or row['merchant_raw']}"
                         f" ${row['amount']} -> {row['status']}{flag}"
                     )
+                results.append(archive_message(message_id))
                 return results
             else:  # enter_receipt — parse each image (which may contain multiple receipts)
                 date_override = directive_value  # "M/D[/YY]" from memo, or None
@@ -215,6 +216,7 @@ def _process_message(msg: Message) -> list[str]:
                 # Raise so fetch() leaves the email unread for retry next run.
                 if not_found:
                     raise RuntimeError(not_found[0])
+                results.append(archive_message(message_id))
                 return results
         except Exception as exc:  # noqa: BLE001
             # Re-raise "not found" so fetch() leaves the email unread for retry.
