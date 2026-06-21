@@ -629,8 +629,10 @@ def sync_returns_placeholder() -> str:
         "account_id": planned["id"],
         "date": datetime.today().strftime("%Y-%m-%d"),
         "amount": placeholder_millis,
-        "cleared": "cleared",
+        "cleared": "uncleared",
         "approved": True,
+        "payee_id": None,
+        "payee_name": None,
         "memo": _RETURNS_PLACEHOLDER_MEMO,
     }
     if rta_cat:
@@ -642,10 +644,6 @@ def sync_returns_placeholder() -> str:
             return (
                 f"returns-placeholder: no change (${placeholder_millis / 1000:.2f})"
             )
-        if placeholder.get("payee_id"):
-            txn_body["payee_id"] = placeholder["payee_id"]
-        elif placeholder.get("payee_name"):
-            txn_body["payee_name"] = placeholder["payee_name"]
         _api(
             "PUT",
             f"/budgets/{budget}/transactions/{placeholder['id']}",
@@ -653,8 +651,7 @@ def sync_returns_placeholder() -> str:
         )
         old = placeholder["amount"] / 1000
         new = placeholder_millis / 1000
-        return f"returns-placeholder: updated ${old:.2f} → ${new:.2f}"
+        return f"returns-placeholder: updated ${old:.2f} -> ${new:.2f}"
     else:
-        txn_body["payee_name"] = "Returns Offset"
         _api("POST", f"/budgets/{budget}/transactions", {"transaction": txn_body})
         return f"returns-placeholder: created ${placeholder_millis / 1000:.2f}"
