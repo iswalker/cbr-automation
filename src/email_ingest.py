@@ -23,6 +23,11 @@ from .parse_receipt import parse_image, parse_text
 
 IMAGE_MIME_PREFIX = "image/"
 
+# Subjects matching any of these patterns are silently archived and skipped.
+_IGNORE_SUBJECT_RES = [
+    re.compile(r"new sign-in to your account", re.IGNORECASE),
+]
+
 _ROUTE_RE = re.compile(r"^(?:route|enter)\s+to\s+(.+)", re.IGNORECASE)
 # Optional date between "enter" and "receipt": "Enter 6/16 receipt..." or "Enter receipt..."
 _ENTER_RECEIPT_RE = re.compile(
@@ -267,7 +272,18 @@ def fetch() -> None:
                 print(f"  fetch failed for {num!r}")
                 continue
             msg = email.message_from_bytes(msg_data[0][1])
-            print(f"\n  Subject: {_decode(msg.get('Subject'))!r}")
+            subject = _decode(msg.get("Subject"))
+            print(f"\n  Subject: {subject!r}")
+            if any(pat.search(subject) for pat in _IGNORE_SUBJECT_RES):
+                all_mail = _all_mail_folder(conn)
+                typ2, uid_data = conn.fetch(num, "(UID)")
+                if typ2 == "OK":
+                    uid_match = re.search(rb"UID\s+(\d+)", uid_data[0])
+                    if uid_match:
+                        conn.uid("MOVE", uid_match.group(1), f'"{all_mail}"')
+                conn.store(num, "+FLAGS", "\\Seen")
+                print("    [ignored] subject matched ignore list — archived")
+                continue
             try:
                 for line in _process_message(msg):
                     print(f"    {line}")
