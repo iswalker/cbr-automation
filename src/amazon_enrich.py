@@ -157,15 +157,24 @@ def _extract_order_details(page: Page, order_url: str, verbose: bool = False) ->
                         return NodeFilter.FILTER_ACCEPT;
                     }}
                 );
-                let lastHeader = '';
+                // Track the nearest block-level ancestor of the last header, not the text
+                // itself. Two "Delivered June 21" strings in *different* DOM containers are
+                // different sections even though the text is identical.
+                let lastHeaderBlock = null;
                 let node;
                 while ((node = walker.nextNode())) {
                     const t = node.textContent.trim();
                     if (!t) continue;
-                    if (/^(Arriving|Delivered|Preparing|Shipped)/i.test(t) && t.length < 80) {
-                        if (t !== lastHeader) {
+                    if (/^(Arriving|Delivered|Preparing|Shipped|Not yet shipped|Pickup available)/i.test(t) && t.length < 80) {
+                        let blockEl = node.parentElement;
+                        while (blockEl) {
+                            const tag = (blockEl.tagName || '').toLowerCase();
+                            if (['div','section','article','li'].includes(tag)) break;
+                            blockEl = blockEl.parentElement;
+                        }
+                        if (blockEl !== lastHeaderBlock) {
                             lines.push('\\n--- SHIPMENT SECTION: ' + t + ' ---');
-                            lastHeader = t;
+                            lastHeaderBlock = blockEl;
                         }
                     } else {
                         lines.push(t);
