@@ -205,36 +205,54 @@ def _extract_order_details(page: Page, order_url: str, verbose: bool = False) ->
 
 
 def _match_cluster(clusters: list[dict], rewards: float, target_millis: int) -> tuple[list[dict], float]:
-    """Return (items, rewards_used) for the cluster that matches target_millis.
+    """Return (items, rewards_used) whose prices sum to target_millis.
 
-    Tries each cluster alone without rewards, then with rewards applied.
-    Falls back to all clusters combined if no single cluster matches.
+    Search order (stops at first match):
+      1. Each cluster individually (fast path — covers simple single-shipment orders)
+      2. All items combined (covers orders where all items are in one section)
+      3. Every subset of 1..n-1 items (covers cross-cluster charge batches, i.e. when
+         Amazon's delivery groupings differ from the actual charge groupings)
+      4. Fall back: return all items as best guess
     """
-    _TOL = 2  # allow ±$0.002 for floating-point drift
+    from itertools import combinations
 
-    def _cluster_millis(items: list[dict]) -> int:
+    _TOL = 2  # allow ±$0.002 rounding drift
+
+    def _sum_millis(items: list[dict]) -> int:
         return -int(round(sum(i["price"] for i in items) * 1000))
 
     rewards_millis = int(round(rewards * 1000)) if rewards else 0
+    all_items = [item for c in clusters for item in (c.get("items") or [])]
 
-    # Single-cluster match: try without rewards first, then with.
-    for use_rewards in (False, True):
-        for cluster in clusters:
-            items = cluster.get("items") or []
-            base = _cluster_millis(items)
+    def _try(items: list[dict]) -> tuple[list[dict], float] | None:
+        base = _sum_millis(items)
+        for use_rewards in (False, True):
             total = base + (rewards_millis if use_rewards else 0)
             if abs(total - target_millis) <= _TOL:
                 return items, (rewards if use_rewards else 0.0)
+        return None
 
-    # Multi-cluster fallback: all items combined, with/without rewards.
-    all_items = [item for c in clusters for item in (c.get("items") or [])]
-    for use_rewards in (False, True):
-        base = _cluster_millis(all_items)
-        total = base + (rewards_millis if use_rewards else 0)
-        if abs(total - target_millis) <= _TOL:
-            return all_items, (rewards if use_rewards else 0.0)
+    # 1. Per-cluster match
+    for cluster in clusters:
+        result = _try(cluster.get("items") or [])
+        if result:
+            return result
 
-    # No match — return everything without rewards as best guess.
+    # 2. All items combined
+    result = _try(all_items)
+    if result:
+        return result
+
+    # 3. Subset-sum across all items (handles cross-shipment charge splits).
+    #    With typical order sizes (≤15 items) this is fast (2^15 = 32 768 subsets max).
+    n = len(all_items)
+    for size in range(1, n):
+        for subset in combinations(all_items, size):
+            result = _try(list(subset))
+            if result:
+                return result
+
+    # 4. No match — return everything without rewards as best guess.
     return all_items, 0.0
 
 
