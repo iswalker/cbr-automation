@@ -12,7 +12,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import amazon_enrich, config, email_ingest, ezpass_import, notify, paypal_import, pipeline, queue_store, sheet
+from . import amazon_enrich, config, email_ingest, ezpass_import, notify, paypal_import, pipeline, queue_store, sheet, starbucks_import
 from .parse_receipt import parse_image
 from .retailers import MERCHANT_BLACKLIST
 from .submit_rebate import RebateInput, submit
@@ -168,6 +168,20 @@ def cmd_paypal(args) -> None:
         print(f"  {line}")
 
 
+def cmd_starbucks(args) -> None:
+    if args.setup:
+        starbucks_import.setup_login()
+        return
+    account_id = config.env("STARBUCKS_ACCOUNT_ID", "") or args.account
+    if not account_id:
+        print("Specify --account <ynab-account-id> or set STARBUCKS_ACCOUNT_ID in config/.env")
+        return
+    since = args.since or config.env("STARBUCKS_IMPORT_SINCE", "")
+    lines = starbucks_import.run_import(account_id=account_id, dry_run=args.dry_run, since=since)
+    for line in lines:
+        print(f"  {line}")
+
+
 def cmd_rewards(args) -> None:
     """Manually redeem PayPal Rewards points as cash (if above threshold)."""
     lines = paypal_import.redeem_rewards(dry_run=getattr(args, "dry_run", False))
@@ -230,6 +244,19 @@ def cmd_daily(_args) -> None:
         except Exception as exc:  # noqa: BLE001
             troubles.append(f"paypal-rewards FAILED: {type(exc).__name__}: {exc}")
 
+    starbucks_account = config.env("STARBUCKS_ACCOUNT_ID", "")
+    if config.env("STARBUCKS_PROFILE_DIR") and starbucks_account:
+        try:
+            for line in starbucks_import.run_import(
+                account_id=starbucks_account,
+                since=config.env("STARBUCKS_IMPORT_SINCE", ""),
+            ):
+                print(f"  [starbucks] {line}")
+                if "ERROR" in line:
+                    troubles.append(f"starbucks-import: {line}")
+        except Exception as exc:  # noqa: BLE001
+            troubles.append(f"starbucks-import FAILED: {type(exc).__name__}: {exc}")
+
     # Run Amazon enrich after PayPal import so any Amazon transactions imported this run
     # are enriched in the same daily job rather than waiting until the next day.
     if config.env("AMAZON_PROFILE_DIR"):
@@ -287,6 +314,12 @@ def main(argv=None) -> int:
     s = sub.add_parser("rewards", help="redeem PayPal Rewards points as cash (if above threshold)")
     s.add_argument("--dry-run", action="store_true", help="check balance but do not redeem")
     s.set_defaults(func=cmd_rewards)
+    s = sub.add_parser("starbucks", help="import Starbucks card orders into YNAB")
+    s.add_argument("--account", default="", help="YNAB account ID (or set STARBUCKS_ACCOUNT_ID in .env)")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--since", default="", metavar="YYYY-MM-DD", help="only import transactions after this date")
+    s.add_argument("--setup", action="store_true", help="open Chrome to log in to Starbucks")
+    s.set_defaults(func=cmd_starbucks)
     s = sub.add_parser("enrich", help="enrich Amazon YNAB transactions with order line items")
     s.add_argument("--limit", type=int, default=None, help="process at most N transactions")
     s.add_argument("--dry-run", action="store_true", help="fetch details but do not update YNAB")

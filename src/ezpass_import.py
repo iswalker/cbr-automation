@@ -24,9 +24,16 @@ def _is_login_page(page) -> bool:
         return "Username *" in body or ("Password *" in body and "Login" in body)
     except Exception:
         return False
-# Matches list rows: "DMB / Delaware Memorial Br,  06/09/2026, 12:05:49 PM,  ($4.75),"
+# Matches list rows in both comma-inline and multi-line (Angular SPA) formats:
+#   "DMB / Delaware Memorial Br,  06/09/2026, 12:05:49 PM,  ($4.75),"   (inline)
+#   "40W / Toll Zone 40 Westbound\n06/13/2026\n07:51:05 PM\n($6.49)"    (multi-line)
+# Field separator is [,\n] so either a comma or a bare newline between fields works.
+# Location is captured as a single line (no newlines), starting with a word char or '/'.
 _ROW_RE = re.compile(
-    r"^(.+?),\s*(\d{2}/\d{2}/\d{4}),\s*\d{2}:\d{2}:\d{2}\s*(?:AM|PM),\s*(\(\$[\d,.]+\))",
+    r"^([\w/][^\n]*?)[,\n]\s*"           # location (single line)
+    r"(\d{2}/\d{2}/\d{4})[,\n]\s*"       # date
+    r"(\d{2}:\d{2}:\d{2}\s*(?:AM|PM))[,\n]\s*"  # time
+    r"(\(\$[\d,.]+\))",                   # amount e.g. ($4.75)
     re.MULTILINE,
 )
 
@@ -82,6 +89,8 @@ def _launch_ctx(pw):
 
 def _auto_login(page: Page) -> None:
     """Click through EZ-Pass login using Chrome's saved credentials."""
+    # Give Chrome time to autofill username + password before we click.
+    time.sleep(3)
     for _ in range(15):
         if not _is_login_page(page):
             return
@@ -98,6 +107,42 @@ def _auto_login(page: Page) -> None:
     )
 
 
+def _set_date_filter(page: Page, label: str = "Last 30 Days") -> None:
+    """Select the desired date range in the Display dropdown and click Filter.
+
+    The E-ZPass SPA defaults to 'Last 7 Days'; we need at least 30 days to catch
+    transactions that posted a week or more after the toll was taken.
+    """
+    try:
+        # Check current value — if already correct, skip.
+        body = page.inner_text("body", timeout=5_000)
+        if label in body:
+            # Already showing the right range; click Filter anyway to refresh.
+            filter_btn = page.get_by_role("button", name="Filter")
+            if filter_btn.count():
+                filter_btn.first.click()
+                time.sleep(3)
+            return
+
+        # Open the Display dropdown (mat-select or native select).
+        display_sel = page.locator("mat-select, select").first
+        display_sel.click()
+        time.sleep(1)
+
+        # Pick the matching option.
+        option = page.get_by_role("option", name=label)
+        if not option.count():
+            option = page.get_by_text(label)
+        option.first.click()
+        time.sleep(1)
+
+        # Click the Filter button to apply.
+        page.get_by_role("button", name="Filter").first.click()
+        time.sleep(4)
+    except Exception as exc:
+        print(f"    [ezpass] could not set date filter to '{label}': {exc}")
+
+
 def _scrape_transactions(page: Page) -> list[dict]:
     page.goto(EZPASS_URL, wait_until="load", timeout=60_000)
     time.sleep(4)
@@ -107,6 +152,8 @@ def _scrape_transactions(page: Page) -> list[dict]:
         _auto_login(page)
         page.goto(EZPASS_URL, wait_until="load", timeout=60_000)
         time.sleep(6)
+
+    _set_date_filter(page, "Last 30 Days")
 
     transactions = _parse_with_transponders(page)
     if not transactions:
@@ -123,8 +170,9 @@ def _parse_with_transponders(page: Page) -> list[dict]:
         return []
 
     results = []
-    for location, date_str, amount_str in rows:
+    for location, date_str, time_str, amount_str in rows:
         location = location.strip()
+        time_str = time_str.strip()
         date = datetime.strptime(date_str, "%m/%d/%Y").strftime("%Y-%m-%d")
         amount_millis = _parse_amount(amount_str)
 
@@ -145,6 +193,7 @@ def _parse_with_transponders(page: Page) -> list[dict]:
 
         results.append({
             "date": date,
+            "time": time_str,
             "amount_millis": amount_millis,
             "location": location,
             "transponder": transponder,
@@ -154,7 +203,15 @@ def _parse_with_transponders(page: Page) -> list[dict]:
 
 
 def _existing_txn_keys(budget: str, account_id: str) -> set[str]:
-    """Dedup key is date|amount|location (location stripped from memo after ' - ')."""
+    """Return dedup keys for existing YNAB transactions.
+
+    New format memo: "Honda - DMB / Delaware Memorial Br @ 08:28:10 PM"
+      → key "2026-06-13|-4750|DMB / Delaware Memorial Br @ 08:28:10 PM"
+    Legacy format memo (no time): "Honda - DMB / Delaware Memorial Br"
+      → key "2026-06-13|-4750|DMB / Delaware Memorial Br"
+
+    Both forms are stored so old transactions are still de-duped.
+    """
     txns = _ynab._api(
         "GET", f"/budgets/{budget}/accounts/{account_id}/transactions"
     )["data"]["transactions"]
@@ -163,8 +220,8 @@ def _existing_txn_keys(budget: str, account_id: str) -> set[str]:
         if t.get("deleted"):
             continue
         memo = (t.get("memo") or "").strip()
-        location = memo.split(" - ", 1)[-1] if " - " in memo else memo
-        keys.add(f"{t['date']}|{t['amount']}|{location}")
+        location_part = memo.split(" - ", 1)[-1] if " - " in memo else memo
+        keys.add(f"{t['date']}|{t['amount']}|{location_part}")
     return keys
 
 
@@ -192,12 +249,19 @@ def run_import(account_id: str, dry_run: bool = False) -> list[str]:
     payee_id = ezpass_payee["id"] if ezpass_payee else None
 
     results: list[str] = []
+    seen_in_this_run: set[str] = set()  # prevent within-run duplicates
     for txn in transactions:
         car = _car_name(txn["transponder"]) if txn["transponder"] else config.env("EZPASS_CAR_DEFAULT", "Kia")
-        memo = f"{car} - {txn['location']}"
-        key = f"{txn['date']}|{txn['amount_millis']}|{txn['location']}"
-        if key in existing_keys:
+        location_with_time = f"{txn['location']} @ {txn['time']}"
+        memo = f"{car} - {location_with_time}"
+        # Primary key includes time → uniquely identifies each toll pass even if same
+        # location/amount/date (e.g. two bridge crossings in one day).
+        key = f"{txn['date']}|{txn['amount_millis']}|{location_with_time}"
+        # Legacy key (no time) covers transactions imported before this change.
+        legacy_key = f"{txn['date']}|{txn['amount_millis']}|{txn['location']}"
+        if key in existing_keys or legacy_key in existing_keys or key in seen_in_this_run:
             continue
+        seen_in_this_run.add(key)
 
         new_txn: dict = {
             "account_id": account_id,
