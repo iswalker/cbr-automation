@@ -396,9 +396,11 @@ def _build_ynab_txn(
     items = order.get("line_items") or []
     real_items = [it for it in items if it["amount_millis"] < 0]
     discount_items = [it for it in items if it["amount_millis"] > 0]
+    non_tax_real = [it for it in real_items if it["name"].lower() != "tax"]
 
-    if len(real_items) == 1 and not discount_items:
-        txn["memo"] = real_items[0]["name"]
+    if len(non_tax_real) == 1 and not discount_items:
+        # Single item — Tax (if any) rolls into parent amount; use memo only.
+        txn["memo"] = non_tax_real[0]["name"]
         if category_id:
             txn["category_id"] = category_id
     elif items:
@@ -498,6 +500,7 @@ def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[
 
             real_items = [it for it in items if it["amount_millis"] < 0]
             discount_items = [it for it in items if it["amount_millis"] > 0]
+            non_tax_real = [it for it in real_items if it["name"].lower() != "tax"]
 
             update: dict = {}
             if payee_id:
@@ -505,8 +508,8 @@ def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[
             else:
                 update["payee_name"] = "Starbucks"
 
-            if len(real_items) == 1 and not discount_items:
-                update["memo"] = real_items[0]["name"]
+            if len(non_tax_real) == 1 and not discount_items:
+                update["memo"] = non_tax_real[0]["name"]
                 if category_id:
                     update["category_id"] = category_id
             else:
