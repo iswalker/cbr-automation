@@ -23,6 +23,10 @@ _FOR_DATE_RE = re.compile(r"^(for ([A-Za-z]+ \d{1,2}, \d{4}) at \d{1,2}:\d{2} (?
 
 # Bare amount line like "$12.00" — no leading "+" (reloads/modifiers have "+$...")
 _BARE_AMOUNT_RE = re.compile(r"^\$(\d[\d,]*\.\d{2})$")
+# Add-on modifier line like "+$1.25" — rolled into the preceding item's amount
+_ADD_ON_RE = re.compile(r"^\+\$(\d[\d,]*\.\d{2})$")
+# Inline discount like "-$8.00" — becomes a #member inflow subtransaction
+_DISCOUNT_LINE_RE = re.compile(r"^-\$(\d[\d,]*\.\d{2})$")
 
 _DATE_FMTS = ["%B %d, %Y", "%b %d, %Y", "%b. %d, %Y"]
 
@@ -78,33 +82,50 @@ def _parse_transactions(body: str) -> list[dict]:
 
 
 def _parse_receipt_modal(body: str) -> list[dict]:
-    """Extract line items from the page body while a receipt modal is open.
+    """Extract line items from a receipt modal.
 
-    Receipt items appear as:
-        Item Name          ← arbitrary text line
-        $6.75              ← bare "$X.XX", no leading "+"
-
-    Modifiers/add-ons appear as:
-        Modifier Name
-        +$0.00             ← "+" prefix — skip
-
-    Summary rows (Subtotal, Total) are also skipped.
-    Returns [] if the modal doesn't appear to be open or sum check fails.
+    Bare "$X.XX" preceded by a non-skip-label name → new item.
+    "+$X.XX" add-on → rolled into the last item's amount.
+    "-$X.XX" preceded by a non-skip-label → discount accumulated as #member inflow.
+    "-$X.XX" preceded by a skip-label (e.g. "Discount") → summary row, skipped.
     """
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
-    items = []
+    items: list[dict] = []
+    discount_millis = 0
+
     for i, line in enumerate(lines):
-        m = _BARE_AMOUNT_RE.match(line)
-        if m and i > 0:
-            name = lines[i - 1]
+        bare = _BARE_AMOUNT_RE.match(line)
+        addon = _ADD_ON_RE.match(line)
+        discount = _DISCOUNT_LINE_RE.match(line)
+
+        if bare:
+            name = lines[i - 1] if i > 0 else ""
             if (
-                name.lower() not in _SKIP_LABELS
-                and not name.startswith("+")
+                name
+                and name.lower() not in _SKIP_LABELS
                 and not _BARE_AMOUNT_RE.match(name)
+                and not _ADD_ON_RE.match(name)
                 and not name.startswith("$")
             ):
-                millis = -int(round(float(m.group(1).replace(",", "")) * 1000))
+                millis = -int(round(float(bare.group(1).replace(",", "")) * 1000))
                 items.append({"name": name, "amount_millis": millis})
+
+        elif addon and items:
+            # Roll add-on price into the preceding item (e.g. "+$1.25 Vanilla Cold Foam").
+            add_val = int(round(float(addon.group(1).replace(",", "")) * 1000))
+            items[-1]["amount_millis"] -= add_val
+
+        elif discount:
+            # Skip summary discount rows (e.g. "Discount\n-$8.00" already counted above).
+            prev = lines[i - 1].lower() if i > 0 else ""
+            if prev not in _SKIP_LABELS:
+                disc_val = int(round(float(discount.group(1).replace(",", "")) * 1000))
+                discount_millis += disc_val
+
+    if discount_millis:
+        memo = config.env("YNAB_DISCOUNT_MEMO", "#member") or "#member"
+        items.append({"name": memo, "amount_millis": discount_millis})
+
     return items
 
 
@@ -363,7 +384,14 @@ def _build_ynab_txn(
         txn["payee_name"] = "Starbucks"
 
     items = order.get("line_items") or []
-    if items:
+    real_items = [it for it in items if it["amount_millis"] < 0]
+    discount_items = [it for it in items if it["amount_millis"] > 0]
+
+    if len(real_items) == 1 and not discount_items:
+        txn["memo"] = real_items[0]["name"]
+        if category_id:
+            txn["category_id"] = category_id
+    elif items:
         txn["subtransactions"] = [
             {
                 "amount": it["amount_millis"],
@@ -452,18 +480,35 @@ def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[
             items = order.get("line_items") or []
             if not items:
                 continue
-            already_split = bool(ynab_txn.get("subtransactions"))
-            if already_split:
+            has_subs = bool(ynab_txn.get("subtransactions"))
+            existing_memo = (ynab_txn.get("memo") or "").strip()
+            has_custom_memo = bool(existing_memo) and existing_memo != "Starbucks Order"
+            if has_subs or has_custom_memo:
                 continue
-            # Update with subtransactions.
-            subs = [
-                {
-                    "amount": it["amount_millis"],
-                    "memo": it["name"],
-                    **({"category_id": category_id} if category_id else {}),
-                }
-                for it in items
-            ]
+
+            real_items = [it for it in items if it["amount_millis"] < 0]
+            discount_items = [it for it in items if it["amount_millis"] > 0]
+
+            update: dict = {}
+            if payee_id:
+                update["payee_id"] = payee_id
+            else:
+                update["payee_name"] = "Starbucks"
+
+            if len(real_items) == 1 and not discount_items:
+                update["memo"] = real_items[0]["name"]
+                if category_id:
+                    update["category_id"] = category_id
+            else:
+                update["subtransactions"] = [
+                    {
+                        "amount": it["amount_millis"],
+                        "memo": it["name"],
+                        **({"category_id": category_id} if category_id else {}),
+                    }
+                    for it in items
+                ]
+
             tag = " [dry-run]" if dry_run else ""
             item_summary = " -> " + ", ".join(
                 f"{it['name']} ${abs(it['amount_millis'])/1000:.2f}" for it in items
@@ -472,7 +517,7 @@ def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[
                 _ynab._api(
                     "PUT",
                     f"/budgets/{budget}/transactions/{ynab_txn['id']}",
-                    {"transaction": {"subtransactions": subs}},
+                    {"transaction": update},
                 )
             results.append(
                 f"{order['date']} {order['amount_millis']/1000:+.2f} [enriched]{item_summary}{tag}"

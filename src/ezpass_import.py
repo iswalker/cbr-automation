@@ -13,7 +13,7 @@ from . import config
 from . import ynab as _ynab
 
 EZPASS_URL = "https://acct.ezpassde.com/#/Home/Transaction"
-_TRANSPONDER_RE = re.compile(r"Transponder[:\s]+(\S+)")
+_TRANSPONDER_RE = re.compile(r"Transponder[:\s]+([\d\s\-]+)", re.IGNORECASE)
 
 
 def _is_login_page(page) -> bool:
@@ -38,9 +38,14 @@ _ROW_RE = re.compile(
 )
 
 
+def _digits(s: str) -> str:
+    return re.sub(r"\D", "", s)
+
+
 def _car_name(transponder_id: str) -> str:
-    honda = (config.env("EZPASS_TRANSPONDER_HONDA", "") or "").strip()
-    if honda and transponder_id.strip() == honda:
+    honda = _digits(config.env("EZPASS_TRANSPONDER_HONDA", "") or "")
+    scraped = _digits(transponder_id)
+    if honda and scraped and scraped == honda:
         return config.env("EZPASS_CAR_HONDA", "Honda")
     return config.env("EZPASS_CAR_DEFAULT", "Kia")
 
@@ -230,6 +235,7 @@ def run_import(account_id: str, dry_run: bool = False) -> list[str]:
     budget = _ynab._budget_id()
     payees = _ynab._active_payees()
     existing_keys = _existing_txn_keys(budget, account_id)
+    since_date = config.env("EZPASS_IMPORT_SINCE", "")
 
     with sync_playwright() as pw:
         ctx = _launch_ctx(pw)
@@ -251,6 +257,8 @@ def run_import(account_id: str, dry_run: bool = False) -> list[str]:
     results: list[str] = []
     seen_in_this_run: set[str] = set()  # prevent within-run duplicates
     for txn in transactions:
+        if since_date and txn["date"] < since_date:
+            continue
         car = _car_name(txn["transponder"]) if txn["transponder"] else config.env("EZPASS_CAR_DEFAULT", "Kia")
         location_with_time = f"{txn['location']} @ {txn['time']}"
         memo = f"{car} - {location_with_time}"
