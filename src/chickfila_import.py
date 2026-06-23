@@ -39,6 +39,22 @@ _MONTH_ABBR = {
 }
 
 
+def _is_item_metadata(line: str) -> bool:
+    """Return True for lines that are page chrome / order metadata, not purchasable items."""
+    lower = line.lower()
+    return (
+        lower in _SKIP_LABELS
+        or lower.startswith("scan:")
+        or lower.startswith("mobile order:")
+        or lower.startswith("delivery")
+        or lower.startswith("order #")
+        or bool(re.match(r"^total\s*\$\d", lower))  # "Total $14.28" header
+        or bool(re.match(r"\d{1,2}/\d{1,2}/\d{4}", line))  # date like "6/15/2026"
+        or line.startswith("+")  # "+161pts"
+        or bool(re.match(r"^\d+$", line))  # bare numbers
+    )
+
+
 def _parse_detail_body(body: str) -> dict | None:
     """Parse date, order total, and line items from a CFA transaction detail page.
 
@@ -75,24 +91,41 @@ def _parse_detail_body(body: str) -> dict | None:
     if total_millis is None:
         return None
 
-    # --- Line items: each "$X.XX" preceded by its item name ---
+    # --- Line items: forward scan, stop at "Subtotal" ---
+    # Meal combos appear as:  Meal Name → Drink/Side (customization) → $Price
+    # The first non-metadata, non-price line after the previous price is the item name;
+    # any further non-price lines before the next price are customizations (ignored).
     items: list[dict] = []
-    tax_millis = 0
-    for i, line in enumerate(lines):
+    current_item: str | None = None
+    for line in lines:
+        lower = line.lower()
+        if lower == "subtotal":
+            break
         am = _AMOUNT_RE.match(line)
-        if not am or i == 0:
+        if am:
+            if current_item is not None:
+                millis = -int(round(float(am.group(1).replace(",", "")) * 1000))
+                items.append({"name": current_item, "amount_millis": millis})
+                current_item = None
+        elif _is_item_metadata(line):
+            current_item = None  # reset on any header/nav/order-info line
+        else:
+            if current_item is None:
+                current_item = line   # first candidate → item name
+            # else: second+ non-price line → customization/drink choice, ignored
+
+    # --- Tax: found in summary section (after Subtotal) ---
+    tax_millis = 0
+    in_summary = False
+    for i, line in enumerate(lines):
+        if line.lower() == "subtotal":
+            in_summary = True
             continue
-        name = lines[i - 1]
-        name_lower = name.lower()
-        if name_lower == "tax":
-            tax_millis = -int(round(float(am.group(1).replace(",", "")) * 1000))
-        elif (
-            name_lower not in _SKIP_LABELS
-            and not _AMOUNT_RE.match(name)
-            and not name.startswith("+")
-        ):
-            millis = -int(round(float(am.group(1).replace(",", "")) * 1000))
-            items.append({"name": name, "amount_millis": millis})
+        if in_summary and line.lower() == "tax" and i + 1 < len(lines):
+            tm = _AMOUNT_RE.match(lines[i + 1])
+            if tm:
+                tax_millis = -int(round(float(tm.group(1).replace(",", "")) * 1000))
+            break
 
     # Tax is a subtransaction only when there are 2+ food items; otherwise roll into
     # the parent transaction total (single-item orders use a plain memo).
