@@ -38,6 +38,13 @@ _MONTH_ABBR = {
     "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
 }
 
+# Strip the redundant brand prefix from item names (payee already says Chick-fil-A).
+_CFA_PREFIX_RE = re.compile(r"^Chick-fil-A®? ", re.IGNORECASE)
+
+
+def _clean_name(name: str) -> str:
+    return _CFA_PREFIX_RE.sub("", name).strip()
+
 
 def _is_item_metadata(line: str) -> bool:
     """Return True for lines that are page chrome / order metadata, not purchasable items."""
@@ -105,7 +112,7 @@ def _parse_detail_body(body: str) -> dict | None:
         if am:
             if current_item is not None:
                 millis = -int(round(float(am.group(1).replace(",", "")) * 1000))
-                items.append({"name": current_item, "amount_millis": millis})
+                items.append({"name": _clean_name(current_item), "amount_millis": millis})
                 current_item = None
         elif _is_item_metadata(line):
             current_item = None  # reset on any header/nav/order-info line
