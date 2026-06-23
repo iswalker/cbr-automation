@@ -286,11 +286,21 @@ def _launch_ctx(pw):
 
 
 def _is_login_page(page: Page) -> bool:
-    """Detect the Starbucks login form. Only 'username or email address' is unique
-    to the login page; 'forgot your password?' also appears in the site footer."""
+    """Detect Starbucks auth challenges.
+
+    'username or email address' = full login form.
+    're-enter password' / 'we need your password' = re-auth challenge modal.
+    'forgot your password?' is excluded — it appears in the site footer even when
+    fully logged in.
+    """
     try:
         body = page.inner_text("body", timeout=5_000)
-        return "username or email address" in body.lower()
+        lower = body.lower()
+        return (
+            "username or email address" in lower
+            or "re-enter password" in lower
+            or "we need your password" in lower
+        )
     except Exception:
         return False
 
