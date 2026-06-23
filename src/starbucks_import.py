@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import subprocess
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -17,13 +18,16 @@ STARBUCKS_URL = "https://www.starbucks.com/account/history"
 # Order type markers from the Starbucks history SPA.
 _ORDER_TYPES = {"in-store order", "mobile order", "order"}
 
-# "for June 22, 2026 at 11:01 AM" — date is group 1
-_FOR_DATE_RE = re.compile(r"^for ([A-Za-z]+ \d{1,2}, \d{4})", re.IGNORECASE)
+# "for June 22, 2026 at 11:01 AM" — full line captured for use as click target
+_FOR_DATE_RE = re.compile(r"^(for ([A-Za-z]+ \d{1,2}, \d{4}) at \d{1,2}:\d{2} (?:AM|PM))$", re.IGNORECASE)
 
-# Bare amount line like "$12.00" — no leading "+" (reloads have "+$100.00")
+# Bare amount line like "$12.00" — no leading "+" (reloads/modifiers have "+$...")
 _BARE_AMOUNT_RE = re.compile(r"^\$(\d[\d,]*\.\d{2})$")
 
 _DATE_FMTS = ["%B %d, %Y", "%b %d, %Y", "%b. %d, %Y"]
+
+# These labels appear in the receipt modal before a "$X.XX" but are NOT line items.
+_SKIP_LABELS = {"subtotal", "total", "tip", "tax", "discount", "savings"}
 
 
 def _parse_date(s: str) -> str:
@@ -37,35 +41,186 @@ def _parse_date(s: str) -> str:
 
 
 def _parse_transactions(body: str) -> list[dict]:
-    """Walk the page text line-by-line; collect (date, amount_millis) for each order."""
+    """Walk the page text line-by-line; collect order metadata including the
+    exact 'for [date] at [time]' line used as a click target to open the receipt."""
     lines = [ln.strip() for ln in body.splitlines()]
     results: list[dict] = []
     i = 0
     while i < len(lines):
         line = lines[i]
         if line.lower() in _ORDER_TYPES:
-            # Scan the next few lines for "for [date] at [time]"
+            for_text = None
             date = None
             for j in range(i + 1, min(i + 6, len(lines))):
                 m = _FOR_DATE_RE.match(lines[j])
                 if m:
                     try:
-                        date = _parse_date(m.group(1))
+                        date = _parse_date(m.group(2))
+                        for_text = m.group(1)
                     except ValueError:
                         pass
                     break
             if date is None:
                 i += 1
                 continue
-            # Scan the next 20 lines for the first bare "$X.XX" amount.
             for k in range(i + 1, min(i + 20, len(lines))):
                 am = _BARE_AMOUNT_RE.match(lines[k])
                 if am:
                     millis = -int(round(float(am.group(1).replace(",", "")) * 1000))
-                    results.append({"date": date, "amount_millis": millis})
+                    results.append({
+                        "date": date,
+                        "for_text": for_text,
+                        "amount_millis": millis,
+                    })
                     break
         i += 1
     return results
+
+
+def _parse_receipt_modal(body: str) -> list[dict]:
+    """Extract line items from the page body while a receipt modal is open.
+
+    Receipt items appear as:
+        Item Name          ← arbitrary text line
+        $6.75              ← bare "$X.XX", no leading "+"
+
+    Modifiers/add-ons appear as:
+        Modifier Name
+        +$0.00             ← "+" prefix — skip
+
+    Summary rows (Subtotal, Total) are also skipped.
+    Returns [] if the modal doesn't appear to be open or sum check fails.
+    """
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    items = []
+    for i, line in enumerate(lines):
+        m = _BARE_AMOUNT_RE.match(line)
+        if m and i > 0:
+            name = lines[i - 1]
+            if (
+                name.lower() not in _SKIP_LABELS
+                and not name.startswith("+")
+                and not _BARE_AMOUNT_RE.match(name)
+                and not name.startswith("$")
+            ):
+                millis = -int(round(float(m.group(1).replace(",", "")) * 1000))
+                items.append({"name": name, "amount_millis": millis})
+    return items
+
+
+def _order_header_texts(page: Page) -> list[str]:
+    """Return the hidden accessible texts for all order h3 headers, in DOM order.
+
+    Used to map our parsed order list (by for_text) to a DOM index so we can click
+    by index rather than by text — React re-renders the spans after each modal
+    close, making text-based re-queries unreliable.
+    """
+    return page.evaluate(
+        """() => {
+            const spans = [...document.querySelectorAll('.hiddenVisually')];
+            return spans
+                .filter(s => s.textContent.trim().startsWith('for '))
+                .map(s => s.textContent.trim());
+        }"""
+    )
+
+
+def _click_order_by_index(page: Page, idx: int) -> bool:
+    """Click the idx-th order header (0-based) using JS to find the h3 ancestor."""
+    return page.evaluate(
+        """(idx) => {
+            const spans = [...document.querySelectorAll('.hiddenVisually')]
+                .filter(s => s.textContent.trim().startsWith('for '));
+            if (idx >= spans.length) return false;
+            let el = spans[idx].parentElement;
+            while (el) {
+                const tag = el.tagName;
+                if (tag === 'H3' || tag === 'BUTTON' || tag === 'A'
+                        || el.getAttribute('role') === 'button') {
+                    el.click();
+                    return true;
+                }
+                el = el.parentElement;
+            }
+            return false;
+        }""",
+        idx,
+    )
+
+
+def _fetch_line_items(page: Page, for_text: str, dom_idx: int, expected_millis: int) -> list[dict]:
+    """Click an order row by DOM index to open its receipt modal and parse line items."""
+    try:
+        clicked = _click_order_by_index(page, dom_idx)
+        if not clicked:
+            print(f"    [starbucks] could not click order index {dom_idx} ({for_text!r})")
+            return []
+        time.sleep(2)
+
+        # Wait for the receipt modal to appear, then read only its text.
+        modal_sel = "[role='dialog'], [aria-modal='true']"
+        try:
+            page.wait_for_selector(modal_sel, state="visible", timeout=5_000)
+        except Exception:
+            pass
+        modal_text = None
+        for sel in (modal_sel, "[class*='receipt']", "[class*='modal']"):
+            try:
+                loc = page.locator(sel).first
+                if loc.count() and loc.is_visible(timeout=1_000):
+                    modal_text = loc.inner_text(timeout=3_000)
+                    break
+            except Exception:
+                pass
+        if modal_text is None:
+            modal_text = page.inner_text("body")
+        items = _parse_receipt_modal(modal_text)
+
+        # Close modal; wait until it's fully gone before moving to the next order.
+        closed = False
+        for close_action in [
+            lambda: page.keyboard.press("Escape"),
+            lambda: page.locator("button[aria-label*='lose'], button[aria-label*='ismiss']").first.click(),
+        ]:
+            try:
+                close_action()
+                page.wait_for_selector(modal_sel, state="hidden", timeout=3_000)
+                closed = True
+                break
+            except Exception:
+                pass
+        if not closed:
+            time.sleep(1)
+
+        if not items:
+            return []
+
+        # Verify the modal is showing the right receipt by checking for the receipt's
+        # "Total $X.XX" footer line (unique to the modal; the history list shows bare amounts).
+        expected_str = f"${abs(expected_millis)/1000:.2f}"
+        receipt_footer = f"Total\n{expected_str}"
+        if receipt_footer not in modal_text and f"Total {expected_str}" not in modal_text:
+            return []
+
+        total = sum(it["amount_millis"] for it in items)
+        if abs(total - expected_millis) <= 2:
+            return items
+
+        # Handle small tax discrepancy: items may be pre-tax, total includes tax.
+        diff = expected_millis - total
+        if diff < 0 and abs(diff) <= abs(expected_millis) * 0.15:
+            items.append({"name": "Tax", "amount_millis": diff})
+            return items
+
+        print(
+            f"    [starbucks] receipt items sum {total/1000:.2f} "
+            f"!= expected {expected_millis/1000:.2f} — keeping as single transaction"
+        )
+        return []
+
+    except Exception as exc:
+        print(f"    [starbucks] could not fetch line items for {for_text!r}: {exc}")
+        return []
 
 
 def _kill_profile_locks(profile_dir: str) -> None:
@@ -110,65 +265,130 @@ def _launch_ctx(pw):
 
 
 def _is_login_page(page: Page) -> bool:
-    """Detect the Starbucks login form by its field labels, not nav links."""
+    """Detect the Starbucks login form. Only 'username or email address' is unique
+    to the login page; 'forgot your password?' also appears in the site footer."""
     try:
         body = page.inner_text("body", timeout=5_000)
-        return (
-            "username or email address" in body.lower()
-            or "forgot your password?" in body.lower()
-        )
+        return "username or email address" in body.lower()
     except Exception:
         return False
 
 
-def _scrape_transactions(page: Page) -> list[dict]:
-    """Navigate to transaction history and return parsed rows."""
+def _load_history_page(page: Page) -> None:
+    """Navigate to the history page and wait for order content to render."""
     page.goto(STARBUCKS_URL, wait_until="load", timeout=60_000)
-    time.sleep(6)
-
+    # Wait for actual order items to appear (SPA lazy-loads the list).
+    try:
+        page.wait_for_function(
+            "() => document.body.innerText.includes('In-store order') "
+            "|| document.body.innerText.includes('Mobile order')",
+            timeout=20_000,
+        )
+    except Exception:
+        pass
     if _is_login_page(page):
         raise RuntimeError(
             "Starbucks session expired — run `python -m src.main starbucks --setup` to log in again."
         )
-
-    # Scroll to load any lazy-rendered transactions.
+    # Scroll to trigger lazy-loading of older transactions.
     for _ in range(5):
         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         time.sleep(1)
 
-    body = page.inner_text("body")
-    results = _parse_transactions(body)
 
-    if not results:
+def _scrape_with_line_items(page: Page, since_date: str = "") -> list[dict]:
+    """Load history, parse orders, then click into each one for line items."""
+    _load_history_page(page)
+    body = page.inner_text("body")
+    orders = _parse_transactions(body)
+
+    if not orders:
         debug_path = Path(config.ROOT) / "starbucks_debug_pagetext.txt"
         debug_path.write_text(body, encoding="utf-8")
-        print(f"    [starbucks] no transactions parsed — raw page text saved to {debug_path.name}")
+        print(f"    [starbucks] no orders parsed — raw page text saved to {debug_path.name}")
+        return []
 
-    return results
+    # Filter date before clicking (no need to click orders we won't import).
+    if since_date:
+        orders = [o for o in orders if o["date"] >= since_date]
+
+    # Build a mapping from for_text -> ALL DOM indices (same for_text can appear at
+    # multiple indices for star redemptions, reloads, and order entries at the same time).
+    dom_texts = _order_header_texts(page)
+    for_text_to_indices: dict[str, list[int]] = {}
+    for i, t in enumerate(dom_texts):
+        for_text_to_indices.setdefault(t, []).append(i)
+
+    for order in orders:
+        ft = order.get("for_text")
+        indices = for_text_to_indices.get(ft, []) if ft else []
+        found: list[dict] = []
+        for dom_idx in indices:
+            result = _fetch_line_items(page, ft, dom_idx, order["amount_millis"])
+            if result:
+                found = result
+                break
+        order["line_items"] = found
+
+    return orders
 
 
-def _existing_txn_keys(budget: str, account_id: str) -> dict[str, int]:
-    """Return a mapping of 'date|millis' -> count of existing YNAB transactions."""
-    txns = _ynab._api(
-        "GET", f"/budgets/{budget}/accounts/{account_id}/transactions"
-    )["data"]["transactions"]
-    counts: dict[str, int] = {}
-    for t in txns:
-        if t.get("deleted"):
-            continue
-        key = f"{t['date']}|{t['amount']}"
-        counts[key] = counts.get(key, 0) + 1
-    return counts
+def _existing_txns(budget: str, account_id: str) -> list[dict]:
+    """Return all non-deleted YNAB transactions for this account."""
+    return [
+        t for t in _ynab._api(
+            "GET", f"/budgets/{budget}/accounts/{account_id}/transactions"
+        )["data"]["transactions"]
+        if not t.get("deleted")
+    ]
+
+
+def _build_ynab_txn(
+    account_id: str,
+    order: dict,
+    payee_id: str | None,
+    category_id: str,
+) -> dict:
+    """Build the YNAB transaction payload for a scraped order."""
+    txn: dict = {
+        "account_id": account_id,
+        "date": order["date"],
+        "amount": order["amount_millis"],
+        "cleared": "cleared",
+        "approved": False,
+    }
+    if payee_id:
+        txn["payee_id"] = payee_id
+    else:
+        txn["payee_name"] = "Starbucks"
+
+    items = order.get("line_items") or []
+    if items:
+        txn["subtransactions"] = [
+            {
+                "amount": it["amount_millis"],
+                "memo": it["name"],
+                **({"category_id": category_id} if category_id else {}),
+            }
+            for it in items
+        ]
+    else:
+        txn["memo"] = "Starbucks Order"
+        if category_id:
+            txn["category_id"] = category_id
+
+    return txn
 
 
 def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[str]:
-    """Scrape Starbucks history and post new order transactions to YNAB.
+    """Scrape Starbucks history and post new order transactions to YNAB with line-item splits.
 
     Reloads (card top-ups) are skipped — they are transfers, not spending.
+    Also enriches any previously-imported flat transactions that now have line items.
     """
     since_date = since or config.env("STARBUCKS_IMPORT_SINCE", "")
     budget = _ynab._budget_id()
-    category_id = config.env("STARBUCKS_CATEGORY_ID", "")
+    category_id = config.env("STARBUCKS_CATEGORY_ID", "") or ""
     payees = _ynab._active_payees()
     starbucks_payee = _ynab._fuzzy_pick("Starbucks", payees, 60)
     payee_id = starbucks_payee["id"] if starbucks_payee else None
@@ -180,58 +400,86 @@ def run_import(account_id: str, dry_run: bool = False, since: str = "") -> list[
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
         )
         try:
-            transactions = _scrape_transactions(page)
+            orders = _scrape_with_line_items(page, since_date=since_date)
         finally:
             ctx.close()
 
-    if not transactions:
-        return ["No Starbucks transactions found (check starbucks_debug_pagetext.txt if unexpected)."]
-
-    # Date-gate; reloads are already excluded by _parse_transactions (only picks order blocks).
-    orders = [t for t in transactions if not since_date or t["date"] >= since_date]
     if not orders:
-        return ["No new Starbucks orders after the import cutoff date."]
+        return ["No Starbucks orders found (check starbucks_debug_pagetext.txt if unexpected)."]
 
-    from collections import Counter
+    existing = _existing_txns(budget, account_id)
+    # Map "date|amount" -> list of existing YNAB transactions for dedup + enrichment.
+    existing_by_key: dict[str, list[dict]] = {}
+    for t in existing:
+        k = f"{t['date']}|{t['amount']}"
+        existing_by_key.setdefault(k, []).append(t)
 
-    # How many times each date|amount appears in the scrape vs. already in YNAB.
-    existing_counts = _existing_txn_keys(budget, account_id)
-    scraped_counts = Counter(f"{t['date']}|{t['amount_millis']}" for t in orders)
+    scraped_counts = Counter(f"{o['date']}|{o['amount_millis']}" for o in orders)
     posted_this_run: Counter = Counter()
-
     results: list[str] = []
-    for txn in orders:
-        key = f"{txn['date']}|{txn['amount_millis']}"
-        to_add = max(0, scraped_counts[key] - existing_counts.get(key, 0))
-        if posted_this_run[key] >= to_add:
-            continue
-        posted_this_run[key] += 1
 
-        new_txn: dict = {
-            "account_id": account_id,
-            "date": txn["date"],
-            "amount": txn["amount_millis"],
-            "memo": "Starbucks Order",
-            "cleared": "cleared",
-            "approved": False,
-        }
-        if payee_id:
-            new_txn["payee_id"] = payee_id
+    for order in orders:
+        key = f"{order['date']}|{order['amount_millis']}"
+        existing_list = existing_by_key.get(key, [])
+
+        # How many more of this key do we need to add?
+        to_add = max(0, scraped_counts[key] - len(existing_list))
+
+        if posted_this_run[key] < to_add:
+            # New transaction.
+            posted_this_run[key] += 1
+            txn_payload = _build_ynab_txn(account_id, order, payee_id, category_id)
+            tag = " [dry-run]" if dry_run else ""
+            items = order.get("line_items") or []
+            item_summary = (
+                " -> " + ", ".join(f"{it['name']} ${abs(it['amount_millis'])/1000:.2f}" for it in items)
+                if items else ""
+            )
+            if not dry_run:
+                _ynab._api("POST", f"/budgets/{budget}/transactions", {"transaction": txn_payload})
+            results.append(
+                f"{order['date']} {order['amount_millis']/1000:+.2f} [new]{item_summary}{tag}"
+            )
+
         else:
-            new_txn["payee_name"] = "Starbucks"
-        if category_id:
-            new_txn["category_id"] = category_id
-
-        if not dry_run:
-            _ynab._api("POST", f"/budgets/{budget}/transactions", {"transaction": new_txn})
-
-        tag = " [dry-run]" if dry_run else ""
-        results.append(
-            f"{txn['date']} {txn['amount_millis'] / 1000.0:+.2f} 'Starbucks Order'{tag}"
-        )
+            # Already exists — check if it needs enrichment (no subtransactions yet).
+            # Use the nth existing transaction for this key, matching our iteration order.
+            idx = posted_this_run[key]  # 0-based index among same-key existing txns
+            posted_this_run[key] += 1
+            if idx >= len(existing_list):
+                continue
+            ynab_txn = existing_list[idx]
+            items = order.get("line_items") or []
+            if not items:
+                continue
+            already_split = bool(ynab_txn.get("subtransactions"))
+            if already_split:
+                continue
+            # Update with subtransactions.
+            subs = [
+                {
+                    "amount": it["amount_millis"],
+                    "memo": it["name"],
+                    **({"category_id": category_id} if category_id else {}),
+                }
+                for it in items
+            ]
+            tag = " [dry-run]" if dry_run else ""
+            item_summary = " -> " + ", ".join(
+                f"{it['name']} ${abs(it['amount_millis'])/1000:.2f}" for it in items
+            )
+            if not dry_run:
+                _ynab._api(
+                    "PUT",
+                    f"/budgets/{budget}/transactions/{ynab_txn['id']}",
+                    {"transaction": {"subtransactions": subs}},
+                )
+            results.append(
+                f"{order['date']} {order['amount_millis']/1000:+.2f} [enriched]{item_summary}{tag}"
+            )
 
     if not results:
-        return ["All Starbucks orders already in YNAB."]
+        return ["All Starbucks orders already in YNAB and fully enriched."]
     return results
 
 
@@ -253,11 +501,19 @@ def setup_login() -> None:
         page = ctx.new_page()
         page.goto(STARBUCKS_URL, wait_until="load", timeout=30_000)
         print("Log in to Starbucks in the browser window. Waiting up to 5 minutes...")
+        # Wait until the history page shows actual order content, not just the
+        # absence of the login form (the SPA shows "Fetching..." before orders load).
         for _ in range(150):
             time.sleep(2)
             try:
-                if not _is_login_page(page):
-                    print("Signed in — session saved.")
+                body = page.inner_text("body", timeout=5_000)
+                has_orders = (
+                    "in-store order" in body.lower()
+                    or "mobile order" in body.lower()
+                    or "starbucks card reload" in body.lower()
+                )
+                if has_orders:
+                    print("Signed in and history loaded — session saved.")
                     break
             except Exception:
                 break

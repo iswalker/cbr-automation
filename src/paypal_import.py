@@ -495,7 +495,6 @@ def redeem_rewards(dry_run: bool = False) -> list[str]:
         "amount": amount_millis,
         "cleared": "cleared",
         "approved": True,
-        "flag_color": "blue",
         "memo": memo,
         "payee_id": "d1ca0191-f54d-474c-a6bf-2870e57f5e4d",  # PayPal payee
     }
