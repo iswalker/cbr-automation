@@ -12,7 +12,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import amazon_enrich, config, email_ingest, ezpass_import, notify, paypal_import, pipeline, queue_store, sheet, starbucks_import
+from . import amazon_enrich, chickfila_import, config, email_ingest, ezpass_import, notify, paypal_import, pipeline, queue_store, sheet, starbucks_import
 from .parse_receipt import parse_image
 from .retailers import MERCHANT_BLACKLIST
 from .submit_rebate import RebateInput, submit
@@ -182,6 +182,20 @@ def cmd_starbucks(args) -> None:
         print(f"  {line}")
 
 
+def cmd_chickfila(args) -> None:
+    if args.setup:
+        chickfila_import.setup_login()
+        return
+    account_id = config.env("CHICKFILA_ACCOUNT_ID", "") or args.account
+    if not account_id:
+        print("Specify --account <ynab-account-id> or set CHICKFILA_ACCOUNT_ID in config/.env")
+        return
+    since = args.since or config.env("CHICKFILA_IMPORT_SINCE", "")
+    lines = chickfila_import.run_import(account_id=account_id, dry_run=args.dry_run, since=since)
+    for line in lines:
+        print(f"  {line}")
+
+
 def cmd_rewards(args) -> None:
     """Manually redeem PayPal Rewards points as cash (if above threshold)."""
     lines = paypal_import.redeem_rewards(dry_run=getattr(args, "dry_run", False))
@@ -257,6 +271,19 @@ def cmd_daily(_args) -> None:
         except Exception as exc:  # noqa: BLE001
             troubles.append(f"starbucks-import FAILED: {type(exc).__name__}: {exc}")
 
+    chickfila_account = config.env("CHICKFILA_ACCOUNT_ID", "")
+    if config.env("CHICKFILA_PROFILE_DIR") and chickfila_account:
+        try:
+            for line in chickfila_import.run_import(
+                account_id=chickfila_account,
+                since=config.env("CHICKFILA_IMPORT_SINCE", ""),
+            ):
+                print(f"  [chickfila] {line}")
+                if "ERROR" in line:
+                    troubles.append(f"chickfila-import: {line}")
+        except Exception as exc:  # noqa: BLE001
+            troubles.append(f"chickfila-import FAILED: {type(exc).__name__}: {exc}")
+
     # Run Amazon enrich after PayPal import so any Amazon transactions imported this run
     # are enriched in the same daily job rather than waiting until the next day.
     if config.env("AMAZON_PROFILE_DIR"):
@@ -320,6 +347,12 @@ def main(argv=None) -> int:
     s.add_argument("--since", default="", metavar="YYYY-MM-DD", help="only import transactions after this date")
     s.add_argument("--setup", action="store_true", help="open Chrome to log in to Starbucks")
     s.set_defaults(func=cmd_starbucks)
+    s = sub.add_parser("chickfila", help="import Chick-fil-A One Card orders into YNAB")
+    s.add_argument("--account", default="", help="YNAB account ID (or set CHICKFILA_ACCOUNT_ID in .env)")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--since", default="", metavar="YYYY-MM-DD", help="only import transactions after this date")
+    s.add_argument("--setup", action="store_true", help="open Chrome to log in to Chick-fil-A")
+    s.set_defaults(func=cmd_chickfila)
     s = sub.add_parser("enrich", help="enrich Amazon YNAB transactions with order line items")
     s.add_argument("--limit", type=int, default=None, help="process at most N transactions")
     s.add_argument("--dry-run", action="store_true", help="fetch details but do not update YNAB")
