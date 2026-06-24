@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import subprocess
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -207,34 +208,29 @@ def _parse_with_transponders(page: Page) -> list[dict]:
     return results
 
 
-def _existing_txn_keys(budget: str, account_id: str) -> set[str]:
-    """Return dedup keys for existing YNAB transactions.
+def _count_ynab_txns(budget: str, account_id: str) -> Counter:
+    """Return Counter of (date, amount) for existing non-deleted YNAB transactions.
 
-    New format memo: "Honda - DMB / Delaware Memorial Br @ 08:28:10 PM"
-      → key "2026-06-13|-4750|DMB / Delaware Memorial Br @ 08:28:10 PM"
-    Legacy format memo (no time): "Honda - DMB / Delaware Memorial Br"
-      → key "2026-06-13|-4750|DMB / Delaware Memorial Br"
-
-    Both forms are stored so old transactions are still de-duped.
+    Using counts rather than exact memo keys avoids false negatives when memo
+    formatting drifts between import runs (e.g. whitespace, time format changes).
+    If YNAB already has N transactions for a given (date, amount), we will only
+    post however many the scraper found minus N — so a genuine double-crossing on
+    the same day is handled correctly while an exact duplicate is blocked.
     """
     txns = _ynab._api(
         "GET", f"/budgets/{budget}/accounts/{account_id}/transactions"
     )["data"]["transactions"]
-    keys = set()
+    c: Counter = Counter()
     for t in txns:
-        if t.get("deleted"):
-            continue
-        memo = (t.get("memo") or "").strip()
-        location_part = memo.split(" - ", 1)[-1] if " - " in memo else memo
-        keys.add(f"{t['date']}|{t['amount']}|{location_part}")
-    return keys
+        if not t.get("deleted"):
+            c[(t["date"], t["amount"])] += 1
+    return c
 
 
 def run_import(account_id: str, dry_run: bool = False) -> list[str]:
     """Scrape EZ-Pass DE and post new toll transactions to YNAB."""
     budget = _ynab._budget_id()
     payees = _ynab._active_payees()
-    existing_keys = _existing_txn_keys(budget, account_id)
     since_date = config.env("EZPASS_IMPORT_SINCE", "")
 
     with sync_playwright() as pw:
@@ -251,25 +247,31 @@ def run_import(account_id: str, dry_run: bool = False) -> list[str]:
     if not transactions:
         return ["No EZ-Pass toll transactions found."]
 
+    # Apply date filter.
+    if since_date:
+        transactions = [t for t in transactions if t["date"] >= since_date]
+
+    # Count how many of each (date, amount) the scraper found vs. YNAB already has.
+    # Posting exactly the difference prevents duplicates regardless of memo formatting.
+    ynab_counts = _count_ynab_txns(budget, account_id)
+    scraped_counts: Counter = Counter(
+        (t["date"], t["amount_millis"]) for t in transactions
+    )
+    # Counter subtraction keeps only keys where scraped > ynab (drops zeros/negatives).
+    remaining: Counter = scraped_counts - ynab_counts
+
     ezpass_payee = _ynab._fuzzy_pick("E-ZPass", payees, 60)
     payee_id = ezpass_payee["id"] if ezpass_payee else None
 
     results: list[str] = []
-    seen_in_this_run: set[str] = set()  # prevent within-run duplicates
     for txn in transactions:
-        if since_date and txn["date"] < since_date:
+        key = (txn["date"], txn["amount_millis"])
+        if remaining[key] <= 0:
             continue
+        remaining[key] -= 1
+
         car = _car_name(txn["transponder"]) if txn["transponder"] else config.env("EZPASS_CAR_DEFAULT", "Kia")
-        location_with_time = f"{txn['location']} @ {txn['time']}"
-        memo = f"{car} - {location_with_time}"
-        # Primary key includes time → uniquely identifies each toll pass even if same
-        # location/amount/date (e.g. two bridge crossings in one day).
-        key = f"{txn['date']}|{txn['amount_millis']}|{location_with_time}"
-        # Legacy key (no time) covers transactions imported before this change.
-        legacy_key = f"{txn['date']}|{txn['amount_millis']}|{txn['location']}"
-        if key in existing_keys or legacy_key in existing_keys or key in seen_in_this_run:
-            continue
-        seen_in_this_run.add(key)
+        memo = f"{car} - {txn['location']} @ {txn['time']}"
 
         new_txn: dict = {
             "account_id": account_id,
