@@ -18,6 +18,31 @@ from .retailers import MERCHANT_BLACKLIST
 from .submit_rebate import RebateInput, submit
 
 
+_SESSION_HINTS = ("--setup", "session expired", "auto-login failed")
+
+
+def _run_with_reauth(tag: str, run_fn, setup_fn, troubles: list[str]) -> None:
+    """Run run_fn(). On session-expiry errors, open the login browser and retry once."""
+    try:
+        lines = list(run_fn())
+    except Exception as exc:  # noqa: BLE001
+        if any(h in str(exc).lower() for h in _SESSION_HINTS):
+            print(f"  [{tag}] session expired — opening re-auth browser (log in to continue)...")
+            try:
+                setup_fn()
+                lines = list(run_fn())
+            except Exception as retry_exc:  # noqa: BLE001
+                troubles.append(f"{tag} FAILED (after re-auth): {type(retry_exc).__name__}: {retry_exc}")
+                return
+        else:
+            troubles.append(f"{tag} FAILED: {type(exc).__name__}: {exc}")
+            return
+    for line in lines:
+        print(f"  [{tag}] {line}")
+        if "ERROR" in line:
+            troubles.append(f"{tag}: {line}")
+
+
 def cmd_ingest(_args) -> None:
     config.ensure_dirs()
     images = sorted(
@@ -238,81 +263,76 @@ def cmd_daily(_args) -> None:
 
     ezpass_account = config.env("EZPASS_ACCOUNT_ID", "")
     if config.env("EZPASS_PROFILE_DIR") and ezpass_account:
-        try:
-            for line in ezpass_import.run_import(account_id=ezpass_account):
-                print(f"  [ezpass] {line}")
-                if "ERROR" in line:
-                    troubles.append(f"ezpass-import: {line}")
-        except Exception as exc:  # noqa: BLE001
-            troubles.append(f"ezpass-import FAILED: {type(exc).__name__}: {exc}")
+        _run_with_reauth(
+            "ezpass-import",
+            lambda: ezpass_import.run_import(account_id=ezpass_account),
+            ezpass_import.setup_login,
+            troubles,
+        )
 
     paypal_account = config.env("PAYPAL_ACCOUNT_ID", "")
     if config.env("PAYPAL_PROFILE_DIR") and paypal_account:
-        try:
-            for line in paypal_import.run_import(account_id=paypal_account,
-                                                   since=config.env("PAYPAL_IMPORT_SINCE", "")):
-                print(f"  [paypal] {line}")
-                if "ERROR" in line:
-                    troubles.append(f"paypal-import: {line}")
-        except Exception as exc:  # noqa: BLE001
-            troubles.append(f"paypal-import FAILED: {type(exc).__name__}: {exc}")
+        _run_with_reauth(
+            "paypal-import",
+            lambda: paypal_import.run_import(
+                account_id=paypal_account,
+                since=config.env("PAYPAL_IMPORT_SINCE", ""),
+            ),
+            paypal_import.setup_login,
+            troubles,
+        )
 
     # Redeem PayPal Rewards points as cash if above threshold.
     if config.env("PAYPAL_PROFILE_DIR") and config.env("PAYPAL_ACCOUNT_ID"):
-        try:
-            for line in paypal_import.redeem_rewards():
-                print(f"  [paypal-rewards] {line}")
-                if "ERROR" in line:
-                    troubles.append(f"paypal-rewards: {line}")
-        except Exception as exc:  # noqa: BLE001
-            troubles.append(f"paypal-rewards FAILED: {type(exc).__name__}: {exc}")
+        _run_with_reauth(
+            "paypal-rewards",
+            paypal_import.redeem_rewards,
+            paypal_import.setup_login,
+            troubles,
+        )
 
     starbucks_account = config.env("STARBUCKS_ACCOUNT_ID", "")
     if config.env("STARBUCKS_PROFILE_DIR") and starbucks_account:
-        try:
-            for line in starbucks_import.run_import(
+        _run_with_reauth(
+            "starbucks-import",
+            lambda: starbucks_import.run_import(
                 account_id=starbucks_account,
                 since=config.env("STARBUCKS_IMPORT_SINCE", ""),
-            ):
-                print(f"  [starbucks] {line}")
-                if "ERROR" in line:
-                    troubles.append(f"starbucks-import: {line}")
-        except Exception as exc:  # noqa: BLE001
-            troubles.append(f"starbucks-import FAILED: {type(exc).__name__}: {exc}")
+            ),
+            starbucks_import.setup_login,
+            troubles,
+        )
 
     chickfila_account = config.env("CHICKFILA_ACCOUNT_ID", "")
     if config.env("CHICKFILA_PROFILE_DIR") and chickfila_account:
-        try:
-            for line in chickfila_import.run_import(
+        _run_with_reauth(
+            "chickfila-import",
+            lambda: chickfila_import.run_import(
                 account_id=chickfila_account,
                 since=config.env("CHICKFILA_IMPORT_SINCE", ""),
-            ):
-                print(f"  [chickfila] {line}")
-                if "ERROR" in line:
-                    troubles.append(f"chickfila-import: {line}")
-        except Exception as exc:  # noqa: BLE001
-            troubles.append(f"chickfila-import FAILED: {type(exc).__name__}: {exc}")
+            ),
+            chickfila_import.setup_login,
+            troubles,
+        )
 
     # Target enrichment — runs before Amazon so both happen in one daily pass.
     if config.env("TARGET_PROFILE_DIR"):
-        try:
-            for line in target_enrich.enrich():
-                print(f"  [target] {line}")
-                if "ERROR" in line:
-                    troubles.append(f"target-enrich: {line}")
-        except Exception as exc:  # noqa: BLE001
-            troubles.append(f"target-enrich FAILED: {type(exc).__name__}: {exc}")
+        _run_with_reauth(
+            "target-enrich",
+            target_enrich.enrich,
+            target_enrich.setup_login,
+            troubles,
+        )
 
     # Run Amazon enrich after PayPal import so any Amazon transactions imported this run
     # are enriched in the same daily job rather than waiting until the next day.
     if config.env("AMAZON_PROFILE_DIR"):
-        try:
-            for line in amazon_enrich.enrich():
-                print(f"  [amazon] {line}")
-                if "ERROR" in line:
-                    troubles.append(f"amazon-enrich: {line}")
-        except Exception as exc:  # noqa: BLE001
-            troubles.append(f"amazon-enrich FAILED: {type(exc).__name__}: {exc}")
+        _run_with_reauth(
+            "amazon-enrich",
+            amazon_enrich.enrich,
+            amazon_enrich.setup_login,
+            troubles,
+        )
 
     # Sync the pending-returns placeholder so YNAB reflects current return queue.
     if config.env("YNAB_API_KEY") and config.env("YNAB_RETURNS_ACCOUNT"):
