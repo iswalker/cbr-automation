@@ -120,43 +120,59 @@ def _is_login_page(page: Page) -> bool:
 
 
 def _dom_find_order_link(page: Page, amount_str: str) -> str | None:
-    """Walk DOM text nodes looking for the exact amount, then search up for an order link."""
-    return page.evaluate("""
-        (amountStr) => {
-            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-            let node;
-            while ((node = walker.nextNode())) {
-                const text = node.textContent.trim();
-                if (text === amountStr || text.startsWith(amountStr) || text.includes(amountStr)) {
-                    let el = node.parentElement;
-                    for (let i = 0; i < 20; i++) {
-                        if (!el) break;
-                        const links = el.querySelectorAll('a[href*="/orders/"]');
-                        if (links.length) return links[0].href;
-                        el = el.parentElement;
-                    }
-                }
-            }
-            return null;
-        }
-    """, amount_str)
+    """Find order URL by pairing 'View purchase' links (DOM) with amounts (inner_text).
+
+    Target renders order prices in a way createTreeWalker misses (CSS/React portals),
+    but page.inner_text() does see them. The page text pattern for each order is:
+        [date]
+        View purchase       <- corresponds to the N-th /orders/<id> link in DOM order
+        $XX.XX
+        #order-number
+        [status]
+    """
+    links: list[str] = page.evaluate("""
+        () => [...document.querySelectorAll('a[href*="/orders/"]')]
+              .map(a => a.href)
+              .filter(h => /\\/orders\\/(\\d{10,}|stores\\/)/.test(h))
+    """)
+    if not links:
+        return None
+
+    body_text = page.inner_text("body")
+    lines = [ln.strip() for ln in body_text.splitlines() if ln.strip()]
+
+    link_idx = 0
+    for i, line in enumerate(lines):
+        if line.lower() == "view purchase":
+            if i + 1 < len(lines):
+                next_line = lines[i + 1]
+                if next_line == amount_str or next_line.startswith(amount_str):
+                    if link_idx < len(links):
+                        return links[link_idx]
+            link_idx += 1
+
+    return None
 
 
 def _try_switch_to_instore_tab(page: Page) -> bool:
-    """Click the In-store tab. Returns True on success."""
+    """Click the In-store tab via JS to bypass any overlay intercepting pointer events."""
     try:
-        # get_by_role doesn't pick up role="tab" in headless; use CSS + text filter instead.
-        tab = page.locator('[role="tab"]').filter(
-            has_text=re.compile(r"in.?store", re.IGNORECASE)
-        )
-        if tab.count():
-            # force=True bypasses overlay elements that intercept pointer events
-            tab.first.click(force=True)
+        clicked: bool = page.evaluate("""
+            () => {
+                const tabs = [...document.querySelectorAll('[role="tab"]')];
+                const tab = tabs.find(t =>
+                    /in.?store/i.test(t.innerText || t.textContent || '')
+                );
+                if (tab) { tab.click(); return true; }
+                return false;
+            }
+        """)
+        if clicked:
             try:
                 page.wait_for_load_state("networkidle", timeout=8_000)
             except Exception:
                 pass
-            time.sleep(2)
+            time.sleep(3)
             return True
     except Exception:
         pass
