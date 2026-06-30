@@ -16,3 +16,7 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+chickfila_debug_pagetext.txt
+enrich_debug_pagetext.txt
+starbucks_debug2.txt
+starbucks_debug_pagetext.txt
