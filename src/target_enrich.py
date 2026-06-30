@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -126,9 +127,9 @@ def _dom_find_order_link(page: Page, amount_str: str) -> str | None:
             let node;
             while ((node = walker.nextNode())) {
                 const text = node.textContent.trim();
-                if (text === amountStr || text.endsWith(amountStr)) {
+                if (text === amountStr || text.startsWith(amountStr) || text.includes(amountStr)) {
                     let el = node.parentElement;
-                    for (let i = 0; i < 15; i++) {
+                    for (let i = 0; i < 20; i++) {
                         if (!el) break;
                         const links = el.querySelectorAll('a[href*="/orders/"]');
                         if (links.length) return links[0].href;
@@ -142,26 +143,23 @@ def _dom_find_order_link(page: Page, amount_str: str) -> str | None:
 
 
 def _try_switch_to_instore_tab(page: Page) -> bool:
-    """Click the In-store / Purchases tab if present. Returns True on success."""
-    keywords = ("in-store", "in store", "purchases", "store pickup", "pickup")
-    for selector in ("button", "[role='tab']", "a"):
-        try:
-            els = page.locator(selector).all()
-        except Exception:
-            continue
-        for el in els:
+    """Click the In-store tab. Returns True on success."""
+    try:
+        # get_by_role doesn't pick up role="tab" in headless; use CSS + text filter instead.
+        tab = page.locator('[role="tab"]').filter(
+            has_text=re.compile(r"in.?store", re.IGNORECASE)
+        )
+        if tab.count():
+            # force=True bypasses overlay elements that intercept pointer events
+            tab.first.click(force=True)
             try:
-                text = el.inner_text(timeout=300).strip().lower()
-                if any(kw in text for kw in keywords):
-                    el.click()
-                    try:
-                        page.wait_for_load_state("networkidle", timeout=8_000)
-                    except Exception:
-                        pass
-                    time.sleep(2)
-                    return True
+                page.wait_for_load_state("networkidle", timeout=8_000)
             except Exception:
-                continue
+                pass
+            time.sleep(2)
+            return True
+    except Exception:
+        pass
     return False
 
 
