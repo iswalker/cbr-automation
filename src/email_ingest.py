@@ -152,6 +152,7 @@ def _process_message(msg: Message) -> list[str]:
             if directive == "route":
                 first_line = plain.splitlines()[0] if plain else ""
                 submit_cbr = bool(re.search(r'\bsubmit\s+cbr\b', first_line, re.IGNORECASE))
+                include_shipping = bool(re.search(r'\bwith\s+shipping\b', first_line, re.IGNORECASE))
                 if images:
                     ext, data = images[0]
                     proof = config.INBOX_DIR / f"{stamp}-{slug}-0{ext}"
@@ -166,14 +167,21 @@ def _process_message(msg: Message) -> list[str]:
                 else:
                     return [f"directive found but no receipt content from {sender!r}"]
                 results = [ynab.post_transaction(receipt, directive_value)]
-                if submit_cbr and proof is not None:
-                    parsed_cbr = parse_image(proof)
-                    row = pipeline.enqueue(proof, parsed_cbr, source, email_id=message_id)
-                    flag = "" if row["status"] == "pending" else "  <-- REVIEW"
-                    results.append(
-                        f"CBR queued: {row['merchant_matched'] or row['merchant_raw']}"
-                        f" ${row['amount']} -> {row['status']}{flag}"
-                    )
+                if submit_cbr:
+                    if proof is not None:
+                        parsed_cbr = parse_image(proof)
+                        row = pipeline.enqueue(proof, parsed_cbr, source, email_id=message_id,
+                                               force_shipping=include_shipping)
+                        flag = "" if row["status"] == "pending" else "  <-- REVIEW"
+                        results.append(
+                            f"CBR queued: {row['merchant_matched'] or row['merchant_raw']}"
+                            f" ${row['amount']} [{row['rebate_type']}] -> {row['status']}{flag}"
+                        )
+                    else:
+                        results.append(
+                            "submit CBR requested but no image/PDF attachment found — "
+                            "forward again with a receipt image attached"
+                        )
                 results.append(archive_message(message_id))
                 return results
             else:  # enter_receipt — parse each image (which may contain multiple receipts)

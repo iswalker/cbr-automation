@@ -8,7 +8,7 @@ from .parse_receipt import ParsedReceipt, rebate_type_for
 from .retailers import match_merchant
 
 
-def enqueue(proof_path: Path, parsed: ParsedReceipt, source: str, email_id: str = "") -> dict:
+def enqueue(proof_path: Path, parsed: ParsedReceipt, source: str, email_id: str = "", force_shipping: bool = False) -> dict:
     """Match the merchant, build a queue row, append it, and return it.
 
     `proof_path` is the artifact uploaded to the rebate form (image or PDF).
@@ -31,7 +31,7 @@ def enqueue(proof_path: Path, parsed: ParsedReceipt, source: str, email_id: str 
         "purchase_date": parsed.purchase_date,
         "amount": f"{parsed.amount:.2f}",
         "shipping": f"{parsed.shipping:.2f}",
-        "rebate_type": rebate_type_for(parsed.shipping),
+        "rebate_type": "5% Cash Back + Shipping" if force_shipping or parsed.shipping > 0 else "5% Cash Back",
         "status": status,
         "message": "" if status == "pending" else f"low match score {score:.0f}",
         "parsed_at": queue_store.now(),
