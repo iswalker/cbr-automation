@@ -28,7 +28,9 @@ _IGNORE_SUBJECT_RES = [
     re.compile(r"new sign-in to your account", re.IGNORECASE),
 ]
 
-_ROUTE_RE = re.compile(r"^(?:route|enter)\s+to\s+(.+)", re.IGNORECASE)
+# Stop capturing before "& submit …" or ", submit …" suffixes so that
+# "Enter to PayPal Credit & submit CBR with shipping" yields "PayPal Credit".
+_ROUTE_RE = re.compile(r"^(?:route|enter)\s+to\s+(.+?)(?:\s*[,&]\s*submit\b.*)?$", re.IGNORECASE)
 # Optional date between "enter" and "receipt": "Enter 6/16 receipt..." or "Enter receipt..."
 _ENTER_RECEIPT_RE = re.compile(
     r"^enter\s+(?:(\d{1,2}/\d{1,2}(?:/\d{2,4})?)\s+)?receipt", re.IGNORECASE

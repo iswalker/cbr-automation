@@ -189,8 +189,11 @@ def _fuzzy_pick(query: str, items: list[dict], threshold: int) -> dict | None:
             hit = process.extractOne(query, [x["name"] for x in focused], scorer=fuzz.WRatio)
             if hit and hit[1] >= threshold:
                 return focused[[x["name"] for x in focused].index(hit[0])]
+            # Focused accounts exist but none scored well enough — don't fall through
+            # to the full list, which could match a completely different account.
+            return None
 
-    # Fall back to the full list.
+    # No accounts in this tier contain the first word — fall back to full list.
     hit = process.extractOne(query, names, scorer=fuzz.WRatio)
     if hit and hit[1] >= threshold:
         return items[names.index(hit[0])]
