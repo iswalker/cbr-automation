@@ -610,10 +610,19 @@ def sync_returns_placeholder() -> str:
 
     # --- Sum pending return amounts -------------------------------------------
     all_txns = _api("GET", f"/budgets/{budget}/transactions")["data"]["transactions"]
-    pending_millis = sum(
-        t["amount"] for t in all_txns
-        if t.get("category_id") in return_cat_ids and not t.get("deleted")
-    )
+    pending_millis = 0
+    for t in all_txns:
+        if t.get("deleted"):
+            continue
+        subs = t.get("subtransactions") or []
+        if subs:
+            # Split transaction: only count the subtransaction lines in return categories.
+            for s in subs:
+                if s.get("category_id") in return_cat_ids and not s.get("deleted"):
+                    pending_millis += s["amount"]
+        else:
+            if t.get("category_id") in return_cat_ids:
+                pending_millis += t["amount"]
     # pending_millis is net outflow (≤ 0 in the normal case); placeholder inflow = absolute value.
     placeholder_millis = max(0, -pending_millis)
 
