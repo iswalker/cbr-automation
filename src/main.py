@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -21,9 +22,19 @@ from .submit_rebate import RebateInput, submit
 _SESSION_HINTS = ("--setup", "session expired", "auto-login failed")
 
 
-def _run_with_reauth(tag: str, run_fn, setup_fn, troubles: list[str]) -> None:
+def _run_with_reauth(
+    tag: str,
+    run_fn,
+    setup_fn,
+    troubles: list[str],
+    setup_subcmd: list[str] | None = None,
+) -> None:
     """Run run_fn(). On session-expiry errors (raised or in returned lines), open the
-    login browser and retry once."""
+    login browser and retry once. If the retry also fails, relaunch the setup browser
+    as a background process so it is open when the notification email arrives.
+
+    setup_subcmd: e.g. ["starbucks", "--setup"] — used only for the background relaunch.
+    """
     def _execute() -> list[str]:
         lines = list(run_fn())
         # Some importers (e.g. Amazon) return session errors as "ERROR …" lines rather
@@ -43,6 +54,10 @@ def _run_with_reauth(tag: str, run_fn, setup_fn, troubles: list[str]) -> None:
                 lines = _execute()
             except Exception as retry_exc:  # noqa: BLE001
                 troubles.append(f"{tag} FAILED (after re-auth): {type(retry_exc).__name__}: {retry_exc}")
+                if setup_subcmd:
+                    # Relaunch setup in background so the window is open when the email arrives.
+                    print(f"  [{tag}] relaunching login browser for when you read the notification...")
+                    subprocess.Popen([sys.executable, "-m", "src.main"] + setup_subcmd)
                 return
         else:
             troubles.append(f"{tag} FAILED: {type(exc).__name__}: {exc}")
@@ -278,6 +293,7 @@ def cmd_daily(_args) -> None:
             lambda: ezpass_import.run_import(account_id=ezpass_account),
             ezpass_import.setup_login,
             troubles,
+            setup_subcmd=["ezpass", "--setup"],
         )
 
     paypal_account = config.env("PAYPAL_ACCOUNT_ID", "")
@@ -290,6 +306,7 @@ def cmd_daily(_args) -> None:
             ),
             paypal_import.setup_login,
             troubles,
+            setup_subcmd=["paypal", "--setup"],
         )
 
     # Redeem PayPal Rewards points as cash if above threshold.
@@ -299,6 +316,7 @@ def cmd_daily(_args) -> None:
             paypal_import.redeem_rewards,
             paypal_import.setup_login,
             troubles,
+            setup_subcmd=["paypal", "--setup"],
         )
 
     starbucks_account = config.env("STARBUCKS_ACCOUNT_ID", "")
@@ -311,6 +329,7 @@ def cmd_daily(_args) -> None:
             ),
             starbucks_import.setup_login,
             troubles,
+            setup_subcmd=["starbucks", "--setup"],
         )
 
     chickfila_account = config.env("CHICKFILA_ACCOUNT_ID", "")
@@ -323,6 +342,7 @@ def cmd_daily(_args) -> None:
             ),
             chickfila_import.setup_login,
             troubles,
+            setup_subcmd=["chickfila", "--setup"],
         )
 
     # Target enrichment — runs before Amazon so both happen in one daily pass.
@@ -332,6 +352,7 @@ def cmd_daily(_args) -> None:
             target_enrich.enrich,
             target_enrich.setup_login,
             troubles,
+            setup_subcmd=["target-enrich", "--setup"],
         )
 
     # Run Amazon enrich after PayPal import so any Amazon transactions imported this run
@@ -342,6 +363,7 @@ def cmd_daily(_args) -> None:
             amazon_enrich.enrich,
             amazon_enrich.setup_login,
             troubles,
+            setup_subcmd=["enrich", "--setup"],
         )
 
     # Sync the pending-returns placeholder so YNAB reflects current return queue.
