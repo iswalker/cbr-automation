@@ -332,6 +332,7 @@ def enrich(limit: int | None = None, dry_run: bool = False) -> list[str]:
         t for t in all_txns
         if "amazon" in (payees.get(t.get("payee_id")) or t.get("payee_name") or "").lower()
         and not t.get("deleted")
+        and not t.get("transfer_account_id")
         and t.get("amount", 0) < 0
         and not t.get("memo")
         and not t.get("category_id")
