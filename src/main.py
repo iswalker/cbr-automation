@@ -22,15 +22,25 @@ _SESSION_HINTS = ("--setup", "session expired", "auto-login failed")
 
 
 def _run_with_reauth(tag: str, run_fn, setup_fn, troubles: list[str]) -> None:
-    """Run run_fn(). On session-expiry errors, open the login browser and retry once."""
-    try:
+    """Run run_fn(). On session-expiry errors (raised or in returned lines), open the
+    login browser and retry once."""
+    def _execute() -> list[str]:
         lines = list(run_fn())
+        # Some importers (e.g. Amazon) return session errors as "ERROR …" lines rather
+        # than raising. Treat those the same as a raised exception.
+        for ln in lines:
+            if "ERROR" in ln and any(h in ln.lower() for h in _SESSION_HINTS):
+                raise RuntimeError(ln)
+        return lines
+
+    try:
+        lines = _execute()
     except Exception as exc:  # noqa: BLE001
         if any(h in str(exc).lower() for h in _SESSION_HINTS):
             print(f"  [{tag}] session expired — opening re-auth browser (log in to continue)...")
             try:
                 setup_fn()
-                lines = list(run_fn())
+                lines = _execute()
             except Exception as retry_exc:  # noqa: BLE001
                 troubles.append(f"{tag} FAILED (after re-auth): {type(retry_exc).__name__}: {retry_exc}")
                 return
