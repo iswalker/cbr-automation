@@ -231,11 +231,16 @@ def _is_login_page(page: Page) -> bool:
     try:
         body = page.inner_text("body", timeout=5_000)
         lower = body.lower()
-        return (
-            ("sign in" in lower or "log in" in lower)
-            and ("email" in lower or "password" in lower)
-            and "transaction" not in lower
-        )
+        # Full login form (email + password fields).
+        if (("sign in" in lower or "log in" in lower)
+                and ("email" in lower or "password" in lower)
+                and "transaction" not in lower):
+            return True
+        # CFA homepage redirect: "Sign In" is the first non-empty line, no transactions.
+        first_line = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+        if first_line.lower() == "sign in" and "transaction" not in lower:
+            return True
+        return False
     except Exception:
         return False
 
