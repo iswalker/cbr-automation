@@ -57,7 +57,10 @@ def _run_with_reauth(
                 if setup_subcmd:
                     # Relaunch setup in background so the window is open when the email arrives.
                     print(f"  [{tag}] relaunching login browser for when you read the notification...")
-                    subprocess.Popen([sys.executable, "-m", "src.main"] + setup_subcmd)
+                    subprocess.Popen(
+                        [sys.executable, "-m", "src.main"] + setup_subcmd,
+                        cwd=str(config.ROOT),
+                    )
                 return
         else:
             troubles.append(f"{tag} FAILED: {type(exc).__name__}: {exc}")

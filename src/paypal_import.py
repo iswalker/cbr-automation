@@ -546,4 +546,7 @@ def setup_login() -> None:
                     print("Timed out. Re-run --setup if needed.")
         else:
             print("Already signed in — session is valid.")
-        ctx.close()
+        try:
+            ctx.close()
+        except Exception:
+            pass

@@ -327,4 +327,7 @@ def setup_login() -> None:
                 break
         else:
             print("Timed out. Re-run --setup if needed.")
-        ctx.close()
+        try:
+            ctx.close()
+        except Exception:
+            pass

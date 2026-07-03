@@ -311,7 +311,10 @@ def setup_login() -> None:
                 break
         else:
             print("Timed out waiting for sign-in. Re-run --setup and try again.")
-        ctx.close()
+        try:
+            ctx.close()
+        except Exception:
+            pass
 
 
 def enrich(limit: int | None = None, dry_run: bool = False) -> list[str]:
