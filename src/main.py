@@ -28,12 +28,15 @@ def _run_with_reauth(
     setup_fn,
     troubles: list[str],
     setup_subcmd: list[str] | None = None,
+    relaunch_pending: set[tuple] | None = None,
 ) -> None:
     """Run run_fn(). On session-expiry errors (raised or in returned lines), open the
-    login browser and retry once. If the retry also fails, relaunch the setup browser
-    as a background process so it is open when the notification email arrives.
+    login browser and retry once. If the retry also fails, add setup_subcmd to
+    relaunch_pending so cmd_daily can launch each unique setup once after all importers
+    finish (avoids two importers sharing a profile killing each other's Chrome windows).
 
-    setup_subcmd: e.g. ["starbucks", "--setup"] — used only for the background relaunch.
+    setup_subcmd: e.g. ["starbucks", "--setup"]
+    relaunch_pending: shared set; caller launches each entry after all importers run.
     """
     def _execute() -> list[str]:
         lines = list(run_fn())
@@ -54,13 +57,8 @@ def _run_with_reauth(
                 lines = _execute()
             except Exception as retry_exc:  # noqa: BLE001
                 troubles.append(f"{tag} FAILED (after re-auth): {type(retry_exc).__name__}: {retry_exc}")
-                if setup_subcmd:
-                    # Relaunch setup in background so the window is open when the email arrives.
-                    print(f"  [{tag}] relaunching login browser for when you read the notification...")
-                    subprocess.Popen(
-                        [sys.executable, "-m", "src.main"] + setup_subcmd,
-                        cwd=str(config.ROOT),
-                    )
+                if setup_subcmd is not None and relaunch_pending is not None:
+                    relaunch_pending.add(tuple(setup_subcmd))
                 return
         else:
             troubles.append(f"{tag} FAILED: {type(exc).__name__}: {exc}")
@@ -271,6 +269,7 @@ def cmd_daily(_args) -> None:
     config.ensure_dirs()
     start = queue_store.now()
     troubles: list[str] = []
+    relaunch_pending: set[tuple] = set()  # unique setup subcmds to relaunch after email
 
     print(f"[daily] start {start}")
     try:
@@ -297,6 +296,7 @@ def cmd_daily(_args) -> None:
             ezpass_import.setup_login,
             troubles,
             setup_subcmd=["ezpass", "--setup"],
+            relaunch_pending=relaunch_pending,
         )
 
     paypal_account = config.env("PAYPAL_ACCOUNT_ID", "")
@@ -310,6 +310,7 @@ def cmd_daily(_args) -> None:
             paypal_import.setup_login,
             troubles,
             setup_subcmd=["paypal", "--setup"],
+            relaunch_pending=relaunch_pending,
         )
 
     # Redeem PayPal Rewards points as cash if above threshold.
@@ -320,6 +321,7 @@ def cmd_daily(_args) -> None:
             paypal_import.setup_login,
             troubles,
             setup_subcmd=["paypal", "--setup"],
+            relaunch_pending=relaunch_pending,
         )
 
     starbucks_account = config.env("STARBUCKS_ACCOUNT_ID", "")
@@ -333,6 +335,7 @@ def cmd_daily(_args) -> None:
             starbucks_import.setup_login,
             troubles,
             setup_subcmd=["starbucks", "--setup"],
+            relaunch_pending=relaunch_pending,
         )
 
     chickfila_account = config.env("CHICKFILA_ACCOUNT_ID", "")
@@ -346,6 +349,7 @@ def cmd_daily(_args) -> None:
             chickfila_import.setup_login,
             troubles,
             setup_subcmd=["chickfila", "--setup"],
+            relaunch_pending=relaunch_pending,
         )
 
     # Target enrichment — runs before Amazon so both happen in one daily pass.
@@ -356,6 +360,7 @@ def cmd_daily(_args) -> None:
             target_enrich.setup_login,
             troubles,
             setup_subcmd=["target-enrich", "--setup"],
+            relaunch_pending=relaunch_pending,
         )
 
     # Run Amazon enrich after PayPal import so any Amazon transactions imported this run
@@ -367,6 +372,7 @@ def cmd_daily(_args) -> None:
             amazon_enrich.setup_login,
             troubles,
             setup_subcmd=["enrich", "--setup"],
+            relaunch_pending=relaunch_pending,
         )
 
     # Sync the pending-returns placeholder so YNAB reflects current return queue.
@@ -386,6 +392,16 @@ def cmd_daily(_args) -> None:
             f"CBR rebate automation: {len(troubles)} item(s) need attention", body))
     else:
         print("[daily] all clear; no notification sent")
+
+    # Launch any pending re-auth browsers AFTER the email so the window is open when
+    # the user reads it. Launched as background processes; deduplicated by subcmd so
+    # importers sharing a profile (e.g. paypal-import + paypal-rewards) only open one window.
+    for subcmd in relaunch_pending:
+        print(f"  [relaunch] opening login browser: {' '.join(subcmd)}")
+        subprocess.Popen(
+            [sys.executable, "-m", "src.main"] + list(subcmd),
+            cwd=str(config.ROOT),
+        )
 
 
 def main(argv=None) -> int:
