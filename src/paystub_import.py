@@ -211,6 +211,15 @@ def post_paystub(p: ParsedPaystub, routing_hint: str, dry_run: bool = False) -> 
     rta = next((c for c in all_cats if c["name"] == "Inflow: Ready to Assign"), None)
     rta_id: str | None = rta["id"] if rta else None
 
+    # Build account_id → transfer payee_id map (subtransaction transfers need the
+    # special "Transfer : [Account]" payee, not transfer_account_id directly).
+    all_payees = _ynab._active_payees()
+    xfer_payee: dict[str, str] = {
+        p["transfer_account_id"]: p["id"]
+        for p in all_payees
+        if p.get("transfer_account_id")
+    }
+
     tithe_cat   = config.env("PAYSTUB_TITHE_CATEGORY_ID", "") or ""
     body_ins_cat = config.env("PAYSTUB_BODY_INSURANCE_CATEGORY_ID", "") or ""
     fed_tax_cat  = config.env("PAYSTUB_FED_TAXES_CATEGORY_ID", "") or ""
@@ -220,16 +229,16 @@ def post_paystub(p: ParsedPaystub, routing_hint: str, dry_run: bool = False) -> 
     subs: list[dict[str, Any]] = []
 
     def add(dollars: float, *, memo: str = "", cat_id: str = "",
-            transfer_id: str = "", outflow: bool = False) -> None:
+            transfer_acct_id: str = "", outflow: bool = False) -> None:
         if dollars == 0.0:
             return
         amt = _millis(dollars)
         if outflow:
             amt = -abs(amt)
         s: dict[str, Any] = {"amount": amt, "memo": memo}
-        if transfer_id:
-            s["payee_id"] = None
-            s["transfer_account_id"] = transfer_id
+        if transfer_acct_id:
+            # Subtransaction transfers require the "Transfer : X" payee_id.
+            s["payee_id"] = xfer_payee.get(transfer_acct_id)
         elif cat_id:
             s["category_id"] = cat_id
         elif rta_id:
@@ -246,7 +255,7 @@ def post_paystub(p: ParsedPaystub, routing_hint: str, dry_run: bool = False) -> 
 
     # 3. HSA → transfer to HSA account
     if hsa_account:
-        add(p.hsa, transfer_id=hsa_account["id"], outflow=True)
+        add(p.hsa, transfer_acct_id=hsa_account["id"], outflow=True)
 
     # 4–7. Benefit deductions
     add(p.aetna_hdhp, memo="Medical",   cat_id=body_ins_cat, outflow=True)
@@ -284,7 +293,7 @@ def post_paystub(p: ParsedPaystub, routing_hint: str, dry_run: bool = False) -> 
         last4 = str(dd.get("account_last4", ""))
         acct_id = config.env(f"PAYSTUB_DD_{last4}", "") or ""
         if acct_id and float(dd.get("amount") or 0) > 0:
-            add(float(dd["amount"]), transfer_id=acct_id, outflow=True)
+            add(float(dd["amount"]), transfer_acct_id=acct_id, outflow=True)
 
     # 16. Remaining balance → RTA (auto-calculated)
     parent_millis = _millis(p.primary_dd_amount)
@@ -321,7 +330,7 @@ def post_paystub(p: ParsedPaystub, routing_hint: str, dry_run: bool = False) -> 
             lines.append(
                 f"  {s['amount'] / 1000:+10.2f}  {s.get('memo', '')!r:22s}"
                 f"  cat={s.get('category_id', '')[:8] or '—':8s}"
-                f"  xfer={s.get('transfer_account_id', '')[:8] or '—'}"
+                f"  xfer_payee={s.get('payee_id', '')[:8] or '—'}"
             )
         return "\n".join(lines)
 
