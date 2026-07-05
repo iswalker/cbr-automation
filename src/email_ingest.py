@@ -31,6 +31,8 @@ _IGNORE_SUBJECT_RES = [
 # Stop capturing before "& submit …" or ", submit …" suffixes so that
 # "Enter to PayPal Credit & submit CBR with shipping" yields "PayPal Credit".
 _ROUTE_RE = re.compile(r"^(?:route|enter)\s+to\s+(.+?)(?:\s*[,&]\s*submit\b.*)?$", re.IGNORECASE)
+# "Enter paystub to <account hint>" — must be checked before _ROUTE_RE.
+_PAYSTUB_ROUTE_RE = re.compile(r"^(?:enter|route)\s+paystub\s+to\s+(.+?)$", re.IGNORECASE)
 # Optional date between "enter" and "receipt": "Enter 6/16 receipt..." or "Enter receipt..."
 _ENTER_RECEIPT_RE = re.compile(
     r"^enter\s+(?:(\d{1,2}/\d{1,2}(?:/\d{2,4})?)\s+)?receipt", re.IGNORECASE
@@ -101,6 +103,26 @@ def _image_attachments(msg: Message, min_bytes: int) -> list[tuple[str, bytes]]:
     return out
 
 
+def _pdf_attachments(msg: Message, min_bytes: int) -> list[tuple[str, bytes]]:
+    """Return (ext, data) tuples for PDF attachments."""
+    out: list[tuple[str, bytes]] = []
+    for part in msg.walk():
+        if part.get_content_maintype() == "multipart":
+            continue
+        filename = part.get_filename()
+        ctype = part.get_content_type()
+        is_pdf = ctype == "application/pdf" or (
+            filename and Path(filename).suffix.lower() == ".pdf"
+        )
+        if not is_pdf:
+            continue
+        payload = part.get_payload(decode=True)
+        if not payload or len(payload) < min_bytes:
+            continue
+        out.append((".pdf", payload))
+    return out
+
+
 def _extract_directive(plain: str) -> tuple[str, str | None, str]:
     """Parse the first non-empty line for a known directive.
 
@@ -114,6 +136,9 @@ def _extract_directive(plain: str) -> tuple[str, str | None, str]:
         stripped = line.strip()
         if not stripped:
             continue
+        m = _PAYSTUB_ROUTE_RE.match(stripped)
+        if m:
+            return "paystub_route", m.group(1).strip(), "\n".join(lines[i + 1:]).strip()
         m = _ROUTE_RE.match(stripped)
         if m:
             return "route", m.group(1).strip(), "\n".join(lines[i + 1:]).strip()
@@ -145,6 +170,21 @@ def _process_message(msg: Message) -> list[str]:
     images = _image_attachments(msg, min_bytes)
     html, plain = _body_parts(msg)
     directive, directive_value, plain_remainder = _extract_directive(plain)
+
+    if directive == "paystub_route":
+        from . import paystub_import
+        try:
+            pdfs = _pdf_attachments(msg, min_bytes=1000)
+            if not pdfs:
+                return ["paystub directive found but no PDF attachment — forward again with the paystub PDF attached"]
+            _ext, data = pdfs[0]
+            pdf_path = config.INBOX_DIR / f"{stamp}-{slug}.pdf"
+            pdf_path.write_bytes(data)
+            parsed = paystub_import.parse_paystub(pdf_path)
+            result = paystub_import.post_paystub(parsed, directive_value)
+            return [result, archive_message(message_id)]
+        except Exception as exc:  # noqa: BLE001
+            return [f"PAYSTUB ERROR: {type(exc).__name__}: {exc}"]
 
     if directive in ("route", "enter_receipt"):
         from . import ynab  # lazy import keeps ynab optional when YNAB_API_KEY absent

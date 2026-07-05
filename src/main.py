@@ -13,7 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import amazon_enrich, chickfila_import, config, email_ingest, ezpass_import, notify, paypal_import, pipeline, queue_store, sheet, starbucks_import, target_enrich
+from . import amazon_enrich, chickfila_import, config, email_ingest, ezpass_import, notify, paypal_import, paystub_import, pipeline, queue_store, sheet, starbucks_import, target_enrich
 from .parse_receipt import parse_image
 from .retailers import MERCHANT_BLACKLIST
 from .submit_rebate import RebateInput, submit
@@ -263,6 +263,24 @@ def cmd_rewards(args) -> None:
         print(f"  {line}")
 
 
+def cmd_paystub(args) -> None:
+    """Parse a paystub PDF and post the paycheck transaction to YNAB."""
+    pdf_path = Path(args.pdf)
+    if not pdf_path.exists():
+        print(f"ERROR: file not found: {pdf_path}")
+        return
+    print(f"Parsing {pdf_path.name}...")
+    parsed = paystub_import.parse_paystub(pdf_path)
+    print(f"  pay_date={parsed.pay_date}  pay_rate=${parsed.pay_rate:,.2f}")
+    print(f"  primary DD ({parsed.primary_dd_last4}): ${parsed.primary_dd_amount:,.2f}")
+    print(f"  other DDs: {parsed.other_direct_deposits}")
+    print(f"  deductions: pre=${parsed.pre_tax_deductions}  post=${parsed.post_tax_deductions}")
+    print(f"  taxes total: ${parsed.taxes_total}")
+    print()
+    result = paystub_import.post_paystub(parsed, args.account, dry_run=args.dry_run)
+    print(result)
+
+
 def cmd_daily(_args) -> None:
     """Unattended nightly run: fetch new emails, auto-submit confident rows, and email
     a summary to NOTIFY_EMAIL if anything needs attention."""
@@ -452,6 +470,11 @@ def main(argv=None) -> int:
     s.add_argument("--dry-run", action="store_true", help="fetch details but do not update YNAB")
     s.add_argument("--setup", action="store_true", help="open browser to log in to Amazon")
     s.set_defaults(func=cmd_enrich)
+    s = sub.add_parser("paystub", help="parse an Accenture paystub PDF and post to YNAB")
+    s.add_argument("--pdf", required=True, metavar="PATH", help="path to the paystub PDF")
+    s.add_argument("--account", required=True, metavar="HINT", help="YNAB account routing hint (e.g. 'Presidential')")
+    s.add_argument("--dry-run", action="store_true", help="show subtransaction breakdown but do not post")
+    s.set_defaults(func=cmd_paystub)
 
     args = parser.parse_args(argv)
     args.func(args)
