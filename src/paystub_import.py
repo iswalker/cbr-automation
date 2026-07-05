@@ -1,7 +1,7 @@
 """Parse Accenture paystub PDFs and post the paycheck transaction to YNAB.
 
 Transaction structure (parent = primary direct deposit, split into subtransactions):
-  1. Tithe                 outflow   10% of gross pay, rounded UP
+  1. Tithe                 inflow    10% of gross pay, rounded UP
   2. Deductions            inflow    pre-tax + post-tax totals → RTA
   3. HSA                   outflow   transfer to HSA account
   4. Medical (Aetna HDHP)  outflow   BODY_INSURANCE category
@@ -236,9 +236,9 @@ def post_paystub(p: ParsedPaystub, routing_hint: str, dry_run: bool = False) -> 
             s["category_id"] = rta_id
         subs.append(s)
 
-    # 1. Tithe — 10% of gross, rounded UP to the nearest cent
+    # 1. Tithe — 10% of gross, rounded UP to the nearest cent (inflow)
     tithe = math.ceil(p.pay_rate * 0.1 * 100) / 100
-    add(tithe, cat_id=tithe_cat, outflow=True)
+    add(tithe, cat_id=tithe_cat)
 
     # 2. Deductions inflow → RTA (pre-tax + post-tax totals combined)
     deductions = round(p.pre_tax_deductions + p.post_tax_deductions, 2)
