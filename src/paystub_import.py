@@ -304,7 +304,7 @@ def post_paystub(p: ParsedPaystub, routing_hint: str, dry_run: bool = False) -> 
         "date": txn_date,
         "amount": parent_millis,
         "payee_name": "Accenture",
-        "memo": f"Pay Date: {p.pay_date}",
+        "memo": "",
         "cleared": "uncleared",
         "approved": True,
         "subtransactions": subs,
