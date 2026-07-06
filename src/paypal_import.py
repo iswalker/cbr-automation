@@ -534,8 +534,9 @@ def setup_login() -> None:
             except RuntimeError:
                 print("Auto-login failed. Please log in manually in the browser window.")
                 # Fall back to polling for manual login.
-                for _ in range(150):
-                    time.sleep(2)
+                print("Waiting up to 4 hours for manual login...")
+                for _ in range(480):  # up to 4 h (30 s intervals)
+                    time.sleep(30)
                     try:
                         if not any(p in page.url.lower() for p in _LOGIN_PATTERNS):
                             print("Signed in — session saved.")
@@ -543,7 +544,7 @@ def setup_login() -> None:
                     except Exception:
                         break
                 else:
-                    print("Timed out. Re-run --setup if needed.")
+                    print("Login window timed out after 4 hours.")
         else:
             print("Already signed in — session is valid.")
         try:

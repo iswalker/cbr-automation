@@ -486,9 +486,9 @@ def setup_login() -> None:
         )
         page = ctx.new_page()
         page.goto(CHICKFILA_URL, wait_until="load", timeout=30_000)
-        print("Log in to Chick-fil-A in the browser window. Waiting up to 5 minutes...")
-        for _ in range(150):
-            time.sleep(2)
+        print("Log in to Chick-fil-A in the browser window. Waiting up to 4 hours...")
+        for _ in range(480):  # up to 4 h (30 s intervals)
+            time.sleep(30)
             try:
                 if not _is_login_page(page):
                     body = page.inner_text("body", timeout=5_000)
@@ -498,7 +498,7 @@ def setup_login() -> None:
             except Exception:
                 break
         else:
-            print("Timed out waiting for login. Re-run --setup if needed.")
+            print("Login window timed out after 4 hours.")
         try:
             ctx.close()
         except Exception:

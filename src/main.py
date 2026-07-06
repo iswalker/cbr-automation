@@ -11,6 +11,7 @@ import argparse
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import amazon_enrich, chickfila_import, config, email_ingest, ezpass_import, notify, paypal_import, paystub_import, pipeline, queue_store, sheet, starbucks_import, target_enrich
@@ -25,23 +26,22 @@ _SESSION_HINTS = ("--setup", "session expired", "auto-login failed")
 def _run_with_reauth(
     tag: str,
     run_fn,
-    setup_fn,
+    setup_fn,  # unused in daily path; kept so cmd_* callers don't need updating
     troubles: list[str],
     setup_subcmd: list[str] | None = None,
-    relaunch_pending: set[tuple] | None = None,
+    pending_reauth: dict | None = None,
+    browsers_launched: dict | None = None,
 ) -> None:
-    """Run run_fn(). On session-expiry errors (raised or in returned lines), open the
-    login browser and retry once. If the retry also fails, add setup_subcmd to
-    relaunch_pending so cmd_daily can launch each unique setup once after all importers
-    finish (avoids two importers sharing a profile killing each other's Chrome windows).
+    """Run run_fn(). On session-expiry errors, launch the login browser non-blocking
+    and queue the task in pending_reauth for cmd_daily's polling loop to retry.
 
     setup_subcmd: e.g. ["starbucks", "--setup"]
-    relaunch_pending: shared set; caller launches each entry after all importers run.
+    pending_reauth: dict mapping subcmd key -> list of {"tag", "run_fn"} to retry
+    browsers_launched: dict mapping subcmd key -> Popen process (deduplicated)
     """
     def _execute() -> list[str]:
         lines = list(run_fn())
-        # Some importers (e.g. Amazon) return session errors as "ERROR …" lines rather
-        # than raising. Treat those the same as a raised exception.
+        # Some importers return session errors as "ERROR …" lines rather than raising.
         for ln in lines:
             if "ERROR" in ln and any(h in ln.lower() for h in _SESSION_HINTS):
                 raise RuntimeError(ln)
@@ -51,18 +51,22 @@ def _run_with_reauth(
         lines = _execute()
     except Exception as exc:  # noqa: BLE001
         if any(h in str(exc).lower() for h in _SESSION_HINTS):
-            print(f"  [{tag}] session expired — opening re-auth browser (log in to continue)...")
-            try:
-                setup_fn()
-                lines = _execute()
-            except Exception as retry_exc:  # noqa: BLE001
-                troubles.append(f"{tag} FAILED (after re-auth): {type(retry_exc).__name__}: {retry_exc}")
-                if setup_subcmd is not None and relaunch_pending is not None:
-                    relaunch_pending.add(tuple(setup_subcmd))
-                return
+            if setup_subcmd is not None and pending_reauth is not None and browsers_launched is not None:
+                key = tuple(setup_subcmd)
+                if key not in browsers_launched:
+                    print(f"  [{tag}] session expired — opening re-auth browser (log in when ready)...")
+                    browsers_launched[key] = subprocess.Popen(
+                        [sys.executable, "-m", "src.main"] + list(key),
+                        cwd=str(config.ROOT),
+                    )
+                else:
+                    print(f"  [{tag}] session expired — re-auth browser already open.")
+                pending_reauth.setdefault(key, []).append({"tag": tag, "run_fn": run_fn})
+            else:
+                troubles.append(f"{tag} FAILED (session expired): {type(exc).__name__}: {exc}")
         else:
             troubles.append(f"{tag} FAILED: {type(exc).__name__}: {exc}")
-            return
+        return
     for line in lines:
         print(f"  [{tag}] {line}")
         if "ERROR" in line:
@@ -281,13 +285,33 @@ def cmd_paystub(args) -> None:
     print(result)
 
 
+def _retry_task(task: dict, troubles: list[str]) -> None:
+    """Retry a single queued task after re-auth and record any failures."""
+    tag, run_fn = task["tag"], task["run_fn"]
+    print(f"  [{tag}] re-auth complete — retrying...")
+    try:
+        lines = list(run_fn())
+        for ln in lines:
+            if "ERROR" in ln and any(h in ln.lower() for h in _SESSION_HINTS):
+                raise RuntimeError(ln)
+        for line in lines:
+            print(f"  [{tag}] {line}")
+            if "ERROR" in line:
+                troubles.append(f"{tag}: {line}")
+    except Exception as retry_exc:  # noqa: BLE001
+        troubles.append(f"{tag} FAILED (after re-auth): {type(retry_exc).__name__}: {retry_exc}")
+
+
 def cmd_daily(_args) -> None:
     """Unattended nightly run: fetch new emails, auto-submit confident rows, and email
     a summary to NOTIFY_EMAIL if anything needs attention."""
     config.ensure_dirs()
     start = queue_store.now()
     troubles: list[str] = []
-    relaunch_pending: set[tuple] = set()  # unique setup subcmds to relaunch after email
+    # Maps subcmd key -> list of {"tag", "run_fn"} waiting for re-auth
+    pending_reauth: dict[tuple, list[dict]] = {}
+    # Maps subcmd key -> background Popen process (deduplicated)
+    browsers_launched: dict[tuple, subprocess.Popen] = {}
 
     print(f"[daily] start {start}")
     try:
@@ -314,7 +338,8 @@ def cmd_daily(_args) -> None:
             ezpass_import.setup_login,
             troubles,
             setup_subcmd=["ezpass", "--setup"],
-            relaunch_pending=relaunch_pending,
+            pending_reauth=pending_reauth,
+            browsers_launched=browsers_launched,
         )
 
     paypal_account = config.env("PAYPAL_ACCOUNT_ID", "")
@@ -328,7 +353,8 @@ def cmd_daily(_args) -> None:
             paypal_import.setup_login,
             troubles,
             setup_subcmd=["paypal", "--setup"],
-            relaunch_pending=relaunch_pending,
+            pending_reauth=pending_reauth,
+            browsers_launched=browsers_launched,
         )
 
     # Redeem PayPal Rewards points as cash if above threshold.
@@ -339,7 +365,8 @@ def cmd_daily(_args) -> None:
             paypal_import.setup_login,
             troubles,
             setup_subcmd=["paypal", "--setup"],
-            relaunch_pending=relaunch_pending,
+            pending_reauth=pending_reauth,
+            browsers_launched=browsers_launched,
         )
 
     starbucks_account = config.env("STARBUCKS_ACCOUNT_ID", "")
@@ -353,7 +380,8 @@ def cmd_daily(_args) -> None:
             starbucks_import.setup_login,
             troubles,
             setup_subcmd=["starbucks", "--setup"],
-            relaunch_pending=relaunch_pending,
+            pending_reauth=pending_reauth,
+            browsers_launched=browsers_launched,
         )
 
     chickfila_account = config.env("CHICKFILA_ACCOUNT_ID", "")
@@ -367,7 +395,8 @@ def cmd_daily(_args) -> None:
             chickfila_import.setup_login,
             troubles,
             setup_subcmd=["chickfila", "--setup"],
-            relaunch_pending=relaunch_pending,
+            pending_reauth=pending_reauth,
+            browsers_launched=browsers_launched,
         )
 
     # Target enrichment — runs before Amazon so both happen in one daily pass.
@@ -378,7 +407,8 @@ def cmd_daily(_args) -> None:
             target_enrich.setup_login,
             troubles,
             setup_subcmd=["target-enrich", "--setup"],
-            relaunch_pending=relaunch_pending,
+            pending_reauth=pending_reauth,
+            browsers_launched=browsers_launched,
         )
 
     # Run Amazon enrich after PayPal import so any Amazon transactions imported this run
@@ -390,7 +420,8 @@ def cmd_daily(_args) -> None:
             amazon_enrich.setup_login,
             troubles,
             setup_subcmd=["enrich", "--setup"],
-            relaunch_pending=relaunch_pending,
+            pending_reauth=pending_reauth,
+            browsers_launched=browsers_launched,
         )
 
     # Sync the pending-returns placeholder so YNAB reflects current return queue.
@@ -402,6 +433,37 @@ def cmd_daily(_args) -> None:
         except Exception as exc:  # noqa: BLE001
             troubles.append(f"returns-placeholder FAILED: {type(exc).__name__}: {exc}")
 
+    # Poll for re-auth completions. Browser windows are already open (launched above).
+    # Check every 5 minutes for up to 4 hours; retry each task when its browser exits.
+    # The email is only sent after this polling finishes so we don't false-alarm.
+    if pending_reauth:
+        n = len(pending_reauth)
+        print(f"[daily] waiting for {n} re-auth login(s) — polling every 5 min for up to 4 hours...")
+        POLL_INTERVAL = 300   # 5 minutes
+        MAX_POLLS = 48        # 4 hours total
+        for _ in range(MAX_POLLS):
+            time.sleep(POLL_INTERVAL)
+            completed_keys = []
+            for key, tasks in list(pending_reauth.items()):
+                proc = browsers_launched.get(key)
+                if proc is None or proc.poll() is None:
+                    continue  # browser still open — user hasn't finished logging in
+                completed_keys.append(key)
+                for task in tasks:
+                    _retry_task(task, troubles)
+            for key in completed_keys:
+                del pending_reauth[key]
+            if not pending_reauth:
+                print("[daily] all re-auth logins completed.")
+                break
+        else:
+            # 4-hour timeout: treat remaining pending tasks as hard failures
+            for key, tasks in pending_reauth.items():
+                for task in tasks:
+                    troubles.append(
+                        f"{task['tag']} FAILED: re-auth login not completed within 4 hours"
+                    )
+
     if troubles:
         body = ("The nightly CBR rebate run flagged the following items:\n\n"
                 + "\n".join(f"- {t}" for t in troubles)
@@ -410,16 +472,6 @@ def cmd_daily(_args) -> None:
             f"CBR rebate automation: {len(troubles)} item(s) need attention", body))
     else:
         print("[daily] all clear; no notification sent")
-
-    # Launch any pending re-auth browsers AFTER the email so the window is open when
-    # the user reads it. Launched as background processes; deduplicated by subcmd so
-    # importers sharing a profile (e.g. paypal-import + paypal-rewards) only open one window.
-    for subcmd in relaunch_pending:
-        print(f"  [relaunch] opening login browser: {' '.join(subcmd)}")
-        subprocess.Popen(
-            [sys.executable, "-m", "src.main"] + list(subcmd),
-            cwd=str(config.ROOT),
-        )
 
 
 def main(argv=None) -> int:

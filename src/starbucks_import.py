@@ -558,11 +558,11 @@ def setup_login() -> None:
         )
         page = ctx.new_page()
         page.goto(STARBUCKS_URL, wait_until="load", timeout=30_000)
-        print("Log in to Starbucks in the browser window. Waiting up to 5 minutes...")
+        print("Log in to Starbucks in the browser window. Waiting up to 4 hours...")
         # Wait until the history page shows actual order content, not just the
         # absence of the login form (the SPA shows "Fetching..." before orders load).
-        for _ in range(150):
-            time.sleep(2)
+        for _ in range(480):  # up to 4 h (30 s intervals)
+            time.sleep(30)
             try:
                 body = page.inner_text("body", timeout=5_000)
                 has_orders = (
@@ -576,7 +576,7 @@ def setup_login() -> None:
             except Exception:
                 break
         else:
-            print("Timed out waiting for login. Re-run --setup if needed.")
+            print("Login window timed out after 4 hours.")
         try:
             ctx.close()
         except Exception:

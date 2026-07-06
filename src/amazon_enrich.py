@@ -300,8 +300,9 @@ def setup_login() -> None:
         )
         page.goto("https://www.amazon.com/", wait_until="load", timeout=30_000)
         # Poll until signed in (home page, not redirected to login).
-        for _ in range(150):  # up to 5 min
-            time.sleep(2)
+        print("Log in to Amazon in the browser window. Waiting up to 4 hours...")
+        for _ in range(480):  # up to 4 h (30 s intervals)
+            time.sleep(30)
             try:
                 url = page.url
             except Exception:
@@ -310,7 +311,7 @@ def setup_login() -> None:
                 print(f"Signed in — session saved. (url: {url})")
                 break
         else:
-            print("Timed out waiting for sign-in. Re-run --setup and try again.")
+            print("Login window timed out after 4 hours.")
         try:
             ctx.close()
         except Exception:
