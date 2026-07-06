@@ -189,11 +189,11 @@ def _fuzzy_pick(query: str, items: list[dict], threshold: int) -> dict | None:
             hit = process.extractOne(query, [x["name"] for x in focused], scorer=fuzz.WRatio)
             if hit and hit[1] >= threshold:
                 return focused[[x["name"] for x in focused].index(hit[0])]
-            # Focused accounts exist but none scored well enough — don't fall through
-            # to the full list, which could match a completely different account.
-            return None
+        # first_word present but not in any item in this tier (or none scored well):
+        # skip this tier entirely so the caller can try the next tier.
+        return None
 
-    # No accounts in this tier contain the first word — fall back to full list.
+    # first_word is empty — fall back to full-list fuzzy match.
     hit = process.extractOne(query, names, scorer=fuzz.WRatio)
     if hit and hit[1] >= threshold:
         return items[names.index(hit[0])]
@@ -344,8 +344,91 @@ def _tier_accounts(accounts: list[dict]) -> tuple[list[dict], list[dict], list[d
     return credit, cash, tracking
 
 
+def _item_memo(item: dict) -> str:
+    qty = item.get("quantity", 1)
+    return f"{item['name']} ({qty})" if qty > 1 else item["name"]
+
+
+def _build_subtransactions(receipt: YnabReceipt, total_millis: int) -> list[dict]:
+    """Build the YNAB subtransaction list from a receipt's line items."""
+    tax_millis = -int(round(receipt.tax * 1000)) if receipt.tax > 0 else 0
+    shipping_millis = -int(round(receipt.shipping * 1000)) if receipt.shipping > 0 else 0
+    coupon_millis = int(round(receipt.coupon * 1000)) if receipt.coupon > 0 else 0
+    rewards_millis = int(round(receipt.rewards * 1000)) if receipt.rewards > 0 else 0
+    # items at discounted prices sum to: total + coupon + rewards - tax - shipping
+    item_total_millis = total_millis - coupon_millis - rewards_millis - tax_millis - shipping_millis
+    subs: list[dict] = []
+    allocated = 0
+    for i, item in enumerate(receipt.line_items):
+        if i < len(receipt.line_items) - 1:
+            amt = -int(round(item["amount"] * 1000))
+            allocated += amt
+        else:
+            amt = item_total_millis - allocated  # last item absorbs rounding
+        subs.append({"amount": amt, "memo": _item_memo(item)})
+    if coupon_millis:
+        subs.append({"amount": coupon_millis, "memo": receipt.coupon_memo})
+    if rewards_millis:
+        subs.append({"amount": rewards_millis, "memo": receipt.rewards_memo})
+    if shipping_millis:
+        subs.append({"amount": shipping_millis, "memo": "Shipping"})
+    if tax_millis:
+        subs.append({"amount": tax_millis, "memo": "Tax"})
+    return subs
+
+
+def _find_matching_txn(
+    account_id: str | None, total_millis: int, iso_date: str, payees: list[dict], merchant: str
+) -> dict | None:
+    """Find an existing unprocessed transaction matching amount and date ±4 days.
+    If account_id is given, only searches that account; otherwise searches all accounts."""
+    budget = _budget_id()
+    try:
+        center = datetime.strptime(iso_date, "%Y-%m-%d")
+    except ValueError:
+        return None
+    since = (center - timedelta(days=4)).strftime("%Y-%m-%d")
+    until = center + timedelta(days=4)
+    if account_id:
+        url = f"/budgets/{budget}/accounts/{account_id}/transactions?since_date={since}"
+    else:
+        url = f"/budgets/{budget}/transactions?since_date={since}"
+    txns = _api("GET", url)["data"]["transactions"]
+    payee_by_id = {p["id"]: p["name"] for p in payees}
+    candidates = []
+    for t in txns:
+        if t.get("deleted"):
+            continue
+        if t.get("amount") != total_millis:
+            continue
+        try:
+            txn_date = datetime.strptime(t["date"], "%Y-%m-%d")
+        except ValueError:
+            continue
+        if not (center - timedelta(days=4) <= txn_date <= until):
+            continue
+        # Skip transactions that already have both a category and a blue flag (already processed).
+        if t.get("category_id") and t.get("flag_color"):
+            continue
+        candidates.append(t)
+    if not candidates:
+        return None
+    # Prefer the candidate whose payee best matches the receipt merchant.
+    best: dict | None = None
+    best_score = -1
+    for t in candidates:
+        payee_name = payee_by_id.get(t.get("payee_id", ""), t.get("payee_name") or "")
+        if payee_name:
+            score = fuzz.WRatio(merchant.lower(), payee_name.lower())
+            if score > best_score:
+                best_score = score
+                best = t
+    return best or candidates[0]
+
+
 def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
-    """Resolve account + payee from YNAB, create the transaction, return status string."""
+    """Resolve account from routing hint, match an existing transaction if possible,
+    update it with subtransactions (preserving top-level memo), or create new if none found."""
     all_accounts = _active_accounts()
     payees = _active_payees()
 
@@ -363,14 +446,32 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
             f"Available accounts: {available}"
         )
 
+    budget = _budget_id()
     payee = _fuzzy_pick(receipt.merchant, payees, _PAYEE_THRESHOLD)
-    payee_id: str | None = payee["id"] if payee else None
     payee_display: str = payee["name"] if payee else receipt.merchant
+    total_millis = -int(round(receipt.total * 1000))
+    iso_date = _to_ynab_date(receipt.purchase_date)
 
-    total_millis = -int(round(receipt.total * 1000))  # outflow = negative milliunits
+    existing = _find_matching_txn(account["id"], total_millis, iso_date, payees, receipt.merchant)
+
+    if existing:
+        # Update the existing transaction — preserve top-level memo, add subtransactions.
+        update: dict = {"flag_color": "blue"}
+        if receipt.line_items:
+            update["subtransactions"] = _build_subtransactions(receipt, total_millis)
+        _api("PUT", f"/budgets/{budget}/transactions/{existing['id']}", {"transaction": update})
+        item_names = ", ".join(_item_memo(item) for item in receipt.line_items)
+        return (
+            f"YNAB updated {account['name']!r}: {payee_display} "
+            f"${receipt.total:.2f} on {existing['date']} "
+            f"-> {len(update.get('subtransactions', []))} subtxns [{item_names}] (txn {existing['id']})"
+        )
+
+    # No match — create a new transaction.
+    payee_id: str | None = payee["id"] if payee else None
     txn: dict = {
         "account_id": account["id"],
-        "date": _to_ynab_date(receipt.purchase_date),
+        "date": iso_date,
         "amount": total_millis,
         "cleared": "uncleared",
         "approved": False,
@@ -379,41 +480,12 @@ def post_transaction(receipt: YnabReceipt, routing_hint: str) -> str:
         txn["payee_id"] = payee_id
     else:
         txn["payee_name"] = receipt.merchant
-
-    def _item_memo(item: dict) -> str:
-        qty = item.get("quantity", 1)
-        return f"{item['name']} ({qty})" if qty > 1 else item["name"]
-
     if receipt.line_items:
-        tax_millis = -int(round(receipt.tax * 1000)) if receipt.tax > 0 else 0
-        shipping_millis = -int(round(receipt.shipping * 1000)) if receipt.shipping > 0 else 0
-        coupon_millis = int(round(receipt.coupon * 1000)) if receipt.coupon > 0 else 0
-        rewards_millis = int(round(receipt.rewards * 1000)) if receipt.rewards > 0 else 0
-        # items at discounted prices sum to: total + coupon + rewards - tax - shipping
-        item_total_millis = total_millis - coupon_millis - rewards_millis - tax_millis - shipping_millis
-        subs = []
-        allocated = 0
-        for i, item in enumerate(receipt.line_items):
-            if i < len(receipt.line_items) - 1:
-                amt = -int(round(item["amount"] * 1000))
-                allocated += amt
-            else:
-                amt = item_total_millis - allocated  # last item absorbs rounding
-            subs.append({"amount": amt, "memo": _item_memo(item)})
-        if coupon_millis:
-            subs.append({"amount": coupon_millis, "memo": receipt.coupon_memo})
-        if rewards_millis:
-            subs.append({"amount": rewards_millis, "memo": receipt.rewards_memo})
-        if shipping_millis:
-            subs.append({"amount": shipping_millis, "memo": "Shipping"})
-        if tax_millis:
-            subs.append({"amount": tax_millis, "memo": "Tax"})
-        txn["subtransactions"] = subs
+        txn["subtransactions"] = _build_subtransactions(receipt, total_millis)
 
-    resp = _api("POST", f"/budgets/{_budget_id()}/transactions", {"transaction": txn})
+    resp = _api("POST", f"/budgets/{budget}/transactions", {"transaction": txn})
     txn_id = resp["data"]["transaction"]["id"]
     item_names = ", ".join(item["name"] for item in receipt.line_items)
-
     return (
         f"YNAB -> {account['name']!r}: {payee_display} "
         f"${receipt.total:.2f} [{item_names}] (txn {txn_id})"
@@ -437,62 +509,21 @@ def enter_receipt(receipt: YnabReceipt, date_override: str | None = None) -> str
     else:
         iso_date = _to_ynab_date(receipt.purchase_date)
     try:
-        center = datetime.strptime(iso_date, "%Y-%m-%d")
+        datetime.strptime(iso_date, "%Y-%m-%d")
     except ValueError:
         return f"enter_receipt: bad date {date_override or receipt.purchase_date!r}"
 
-    since = (center - timedelta(days=4)).strftime("%Y-%m-%d")
     total_millis = -int(round(receipt.total * 1000))  # outflow = negative
-
-    # Fetch all transactions in the window (YNAB returns ≥ since_date).
-    txns = _api("GET", f"/budgets/{budget}/transactions?since_date={since}")["data"]["transactions"]
-
     payees = _active_payees()
-    payee_by_id = {p["id"]: p["name"] for p in payees}
+    best = _find_matching_txn(None, total_millis, iso_date, payees, receipt.merchant)
 
-    until = center + timedelta(days=4)
-    candidates = []
-    for t in txns:
-        if t.get("deleted"):
-            continue
-        if t.get("amount") != total_millis:
-            continue
-        try:
-            txn_date = datetime.strptime(t["date"], "%Y-%m-%d")
-        except ValueError:
-            continue
-        if not (center - timedelta(days=4) <= txn_date <= until):
-            continue
-        # Must lack a category OR lack a flag (already-reviewed transactions are excluded).
-        if t.get("category_id") and t.get("flag_color"):
-            continue
-        candidates.append(t)
-
-    if not candidates:
+    if best is None:
         return (
             f"enter_receipt: no YNAB transaction found for {receipt.merchant!r} "
             f"${receipt.total:.2f} near {iso_date} (±4 days)"
         )
 
-    # Fuzzy-match merchant against payee names on each candidate.
-    best: dict | None = None
-    best_score = -1
-    for t in candidates:
-        payee_name = payee_by_id.get(t.get("payee_id", ""), t.get("payee_name") or "")
-        if not payee_name:
-            continue
-        score = fuzz.WRatio(receipt.merchant.lower(), payee_name.lower())
-        if score > best_score:
-            best_score = score
-            best = t
-
-    if best is None:
-        best = candidates[0]  # fall back to first amount/date match
-
-    def _item_memo(item: dict) -> str:
-        qty = item.get("quantity", 1)
-        return f"{item['name']} ({qty})" if qty > 1 else item["name"]
-
+    payee_by_id = {p["id"]: p["name"] for p in payees}
     payee_display = payee_by_id.get(best.get("payee_id", ""), best.get("payee_name") or receipt.merchant)
 
     if len(receipt.line_items) == 1:
@@ -507,31 +538,7 @@ def enter_receipt(receipt: YnabReceipt, date_override: str | None = None) -> str
             f"-> {memo!r}"
         )
 
-    # Build subtransactions — last item absorbs rounding; shipping, coupon, rewards, and tax are their own rows.
-    tax_millis = -int(round(receipt.tax * 1000)) if receipt.tax > 0 else 0
-    shipping_millis = -int(round(receipt.shipping * 1000)) if receipt.shipping > 0 else 0
-    coupon_millis = int(round(receipt.coupon * 1000)) if receipt.coupon > 0 else 0
-    rewards_millis = int(round(receipt.rewards * 1000)) if receipt.rewards > 0 else 0
-    # items at discounted prices sum to: total + coupon + rewards - tax - shipping
-    item_total_millis = total_millis - coupon_millis - rewards_millis - tax_millis - shipping_millis
-    subs = []
-    allocated = 0
-    for i, item in enumerate(receipt.line_items):
-        if i < len(receipt.line_items) - 1:
-            amt = -int(round(item["amount"] * 1000))
-            allocated += amt
-        else:
-            amt = item_total_millis - allocated  # last item absorbs rounding
-        subs.append({"amount": amt, "memo": _item_memo(item)})
-    if coupon_millis:
-        subs.append({"amount": coupon_millis, "memo": receipt.coupon_memo})
-    if rewards_millis:
-        subs.append({"amount": rewards_millis, "memo": receipt.rewards_memo})
-    if shipping_millis:
-        subs.append({"amount": shipping_millis, "memo": "Shipping"})
-    if tax_millis:
-        subs.append({"amount": tax_millis, "memo": "Tax"})
-
+    subs = _build_subtransactions(receipt, total_millis)
     _api(
         "PUT",
         f"/budgets/{budget}/transactions/{best['id']}",
@@ -539,13 +546,13 @@ def enter_receipt(receipt: YnabReceipt, date_override: str | None = None) -> str
     )
 
     item_names = ", ".join(_item_memo(item) for item in receipt.line_items)
-    if coupon_millis:
+    if receipt.coupon > 0:
         item_names += f", {receipt.coupon_memo} (+${receipt.coupon:.2f})"
-    if rewards_millis:
+    if receipt.rewards > 0:
         item_names += f", {receipt.rewards_memo} (+${receipt.rewards:.2f})"
-    if shipping_millis:
+    if receipt.shipping > 0:
         item_names += f", Shipping (${receipt.shipping:.2f})"
-    if tax_millis:
+    if receipt.tax > 0:
         item_names += f", Tax (${receipt.tax:.2f})"
     return (
         f"enter_receipt: split {payee_display!r} ${receipt.total:.2f} on {best['date']} "

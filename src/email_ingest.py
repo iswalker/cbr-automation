@@ -197,16 +197,16 @@ def _process_message(msg: Message) -> list[str]:
                     ext, data = images[0]
                     proof = config.INBOX_DIR / f"{stamp}-{slug}-0{ext}"
                     proof.write_bytes(data)
-                    receipt = ynab.parse_image(proof)
+                    receipts = ynab.parse_image_multi(proof)
                 elif html:
-                    receipt = ynab.parse_body(html)
+                    receipts = [ynab.parse_body(html)]
                     proof = None
                 elif plain_remainder:
-                    receipt = ynab.parse_body(plain_remainder)
+                    receipts = [ynab.parse_body(plain_remainder)]
                     proof = None
                 else:
                     return [f"directive found but no receipt content from {sender!r}"]
-                results = [ynab.post_transaction(receipt, directive_value)]
+                results = [ynab.post_transaction(r, directive_value) for r in receipts]
                 if submit_cbr:
                     if proof is not None:
                         parsed_cbr = parse_image(proof)
