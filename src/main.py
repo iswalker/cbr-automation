@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import amazon_enrich, chickfila_import, config, email_ingest, ezpass_import, notify, paypal_import, paystub_import, pipeline, queue_store, sheet, starbucks_import, target_enrich
+from . import amazon_enrich, chickfila_import, config, delmarva_import, email_ingest, ezpass_import, notify, paypal_import, paystub_import, pipeline, queue_store, sheet, starbucks_import, target_enrich
 from .parse_receipt import parse_image
 from .retailers import MERCHANT_BLACKLIST
 from .submit_rebate import RebateInput, submit
@@ -263,6 +263,19 @@ def cmd_chickfila(args) -> None:
 def cmd_rewards(args) -> None:
     """Manually redeem PayPal Rewards points as cash (if above threshold)."""
     lines = paypal_import.redeem_rewards(dry_run=getattr(args, "dry_run", False))
+    for line in lines:
+        print(f"  {line}")
+
+
+def cmd_delmarva(args) -> None:
+    if args.setup:
+        delmarva_import.setup_login()
+        return
+    if args.pdf:
+        pdf_bytes = Path(args.pdf).read_bytes()
+        lines = delmarva_import.run_enrich_from_pdf(pdf_bytes, dry_run=args.dry_run)
+    else:
+        lines = delmarva_import.run_enrich(dry_run=args.dry_run)
     for line in lines:
         print(f"  {line}")
 
@@ -522,6 +535,11 @@ def main(argv=None) -> int:
     s.add_argument("--dry-run", action="store_true", help="fetch details but do not update YNAB")
     s.add_argument("--setup", action="store_true", help="open browser to log in to Amazon")
     s.set_defaults(func=cmd_enrich)
+    s = sub.add_parser("delmarva", help="enrich Arcadia Power YNAB transaction with Delmarva bill details")
+    s.add_argument("--pdf", metavar="PATH", default="", help="path to Delmarva bill PDF (skips browser download)")
+    s.add_argument("--dry-run", action="store_true", help="parse and validate but do not update YNAB")
+    s.add_argument("--setup", action="store_true", help="open Chrome to log in to Delmarva")
+    s.set_defaults(func=cmd_delmarva)
     s = sub.add_parser("paystub", help="parse an Accenture paystub PDF and post to YNAB")
     s.add_argument("--pdf", required=True, metavar="PATH", help="path to the paystub PDF")
     s.add_argument("--account", required=True, metavar="HINT", help="YNAB account routing hint (e.g. 'Presidential')")

@@ -193,6 +193,15 @@ def _process_message(msg: Message) -> list[str]:
                 first_line = plain.splitlines()[0] if plain else ""
                 submit_cbr = bool(re.search(r'\bsubmit\s+cbr\b', first_line, re.IGNORECASE))
                 include_shipping = bool(re.search(r'\bwith\s+shipping\b', first_line, re.IGNORECASE))
+
+                # Delmarva bill PDF: detect by "Delmarva" keyword in raw PDF bytes.
+                for _ext, pdf_data in _pdf_attachments(msg, min_bytes=1000):
+                    if b"Delmarva" in pdf_data:
+                        from . import delmarva_import
+                        results = delmarva_import.run_enrich_from_pdf(pdf_data)
+                        results.append(archive_message(message_id))
+                        return results
+
                 if images:
                     ext, data = images[0]
                     proof = config.INBOX_DIR / f"{stamp}-{slug}-0{ext}"
