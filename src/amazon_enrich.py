@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import base64
 import json
+import subprocess
+import time
+from pathlib import Path
 
 import anthropic
 from playwright.sync_api import Page, sync_playwright
@@ -11,6 +14,26 @@ from . import config
 from . import ynab as _ynab
 
 AMAZON_TRANSACTIONS_URL = "https://www.amazon.com/cpe/yourpayments/transactions"
+
+
+def _kill_profile_locks(profile_dir: str) -> None:
+    profile_name = Path(profile_dir).name
+    try:
+        subprocess.run(
+            ["powershell", "-Command",
+             f"Get-WmiObject Win32_Process -Filter \"Name='chrome.exe'\" "
+             f"| Where-Object {{ $_.CommandLine -like '*{profile_name}*' }} "
+             f"| ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"],
+            capture_output=True, timeout=15,
+        )
+    except Exception:
+        pass
+    for lock in ("SingletonLock", "lockfile"):
+        try:
+            (Path(profile_dir) / lock).unlink(missing_ok=True)
+        except OSError:
+            pass
+    time.sleep(2)
 
 _FIND_TXN_PROMPT = (
     "This is the Amazon Payments transactions page. "
@@ -71,7 +94,7 @@ def _vision(img_b64: str, prompt: str, extra_text: str = "") -> str:
 
 def _find_order_url(page: Page, amount_dollars: float) -> str | None:
     """Navigate to Amazon transactions and return the order URL matching the amount."""
-    page.goto(AMAZON_TRANSACTIONS_URL, wait_until="networkidle")
+    page.goto(AMAZON_TRANSACTIONS_URL, wait_until="load", timeout=60_000)
     page.wait_for_timeout(2000)
 
     if "ap/signin" in page.url or "ap/cvf" in page.url:
@@ -283,7 +306,7 @@ def setup_login() -> None:
     profile_dir = config.env("AMAZON_PROFILE_DIR", "")
     if not profile_dir:
         raise RuntimeError("Set AMAZON_PROFILE_DIR in config/.env before running --setup.")
-    import time
+    _kill_profile_locks(profile_dir)
     print(f"Opening browser with profile: {profile_dir}")
     print("Sign in to Amazon in the browser window. Session will be saved automatically.")
     with sync_playwright() as pw:
@@ -298,7 +321,7 @@ def setup_login() -> None:
         page.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
         )
-        page.goto("https://www.amazon.com/", wait_until="load", timeout=30_000)
+        page.goto("https://www.amazon.com/", wait_until="load", timeout=60_000)
         # Poll until signed in (home page, not redirected to login).
         print("Log in to Amazon in the browser window. Waiting up to 4 hours...")
         for _ in range(480):  # up to 4 h (30 s intervals)
@@ -350,6 +373,7 @@ def enrich(limit: int | None = None, dry_run: bool = False) -> list[str]:
     if not unenriched:
         return ["No unenriched Amazon transactions found."]
 
+    _kill_profile_locks(profile_dir)
     results: list[str] = []
     with sync_playwright() as pw:
         ctx = pw.chromium.launch_persistent_context(
