@@ -60,6 +60,93 @@ _LINE_ITEM_RULES = """\
                              If individual prices are not visible, split that subtotal evenly.\
 """
 
+_COSTCO_RAW_PROMPT = """\
+Extract all line items from this Costco receipt as a JSON array.
+Return ONLY the array — no extra text.
+
+Include every meaningful line in receipt order as one of these objects:
+- Regular item:  {"t": "item", "name": "short product name", "amount": <positive float>}
+- Discount line: {"t": "disc", "amount": <positive float>}
+  (a line showing a negative adjustment, e.g. "3.00-" or "/1843108  3.00-")
+- Quantity line: {"t": "qty", "n": <integer>}
+  (a line like "2 @ 13.99" showing the quantity for the NEXT item below it)
+- Tax:           {"t": "tax", "amount": <float>}
+- Grand total:   {"t": "total", "amount": <float>}
+- Date:          {"t": "date", "value": "MM/DD/YYYY"}
+
+Rules for name: short descriptive label; expand KS -> Kirkland Signature.
+Skip item numbers, barcodes, store address, payment method lines.
+Do NOT apply discounts or quantities yourself — list each line type separately.
+"""
+
+
+def _apply_costco_rules(raw_lines: list[dict]) -> tuple[list[dict], float, float, str]:
+    """Apply Costco receipt rules in Python.
+    - Discount lines (t='disc') reduce the amount of the item above them.
+    - Quantity lines (t='qty') set the quantity on the item below them.
+    Returns (items, total, tax, date_str).
+    """
+    items: list[dict] = []
+    pending_qty: int | None = None
+    total = 0.0
+    tax = 0.0
+    date_str = ""
+    for line in raw_lines:
+        t = line.get("t")
+        if t == "item":
+            items.append({
+                "name": str(line.get("name", "")).strip(),
+                "quantity": pending_qty or 1,
+                "amount": round(float(line.get("amount", 0)), 2),
+            })
+            pending_qty = None
+        elif t == "disc":
+            if items:
+                items[-1]["amount"] = round(items[-1]["amount"] - float(line.get("amount", 0)), 2)
+        elif t == "qty":
+            pending_qty = int(line.get("n", 1))
+        elif t == "total":
+            total = round(float(line.get("amount", 0)), 2)
+        elif t == "tax":
+            tax = round(float(line.get("amount", 0)), 2)
+        elif t == "date":
+            date_str = str(line.get("value", ""))
+    return items, total, tax, date_str
+
+
+def parse_costco_receipt(path: Path) -> "YnabReceipt":
+    """Parse a Costco receipt image using Costco-specific discount/quantity rules."""
+    media_type = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+    img_data = base64.standard_b64encode(path.read_bytes()).decode("ascii")
+    model = config.env("OCR_MODEL", "claude-haiku-4-5")
+    client = anthropic.Anthropic()
+    msg = client.messages.create(
+        model=model,
+        max_tokens=2048,
+        messages=[{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": img_data}},
+            {"type": "text", "text": _COSTCO_RAW_PROMPT},
+        ]}],
+    )
+    raw = "".join(b.text for b in msg.content if b.type == "text").strip()
+    if raw.startswith("```"):
+        raw = raw.split("```", 2)[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    start, end = raw.find("["), raw.rfind("]")
+    if start == -1 or end == -1:
+        raise ValueError(f"No JSON array in Costco parse response: {raw!r}")
+    raw_lines = json.loads(raw[start:end + 1])
+    items, total, tax, date_str = _apply_costco_rules(raw_lines)
+    return YnabReceipt(
+        merchant="Costco",
+        purchase_date=date_str,
+        total=total,
+        line_items=items,
+        tax=tax,
+    )
+
+
 YNAB_PROMPT = f"""\
 You are extracting data from a receipt or order confirmation email for entry into a
 budgeting app. Return ONLY a single JSON object with exactly these keys:

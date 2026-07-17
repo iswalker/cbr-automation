@@ -207,6 +207,10 @@ def _process_message(msg: Message) -> list[str]:
                     proof = config.INBOX_DIR / f"{stamp}-{slug}-0{ext}"
                     proof.write_bytes(data)
                     receipts = ynab.parse_image_multi(proof)
+                    receipts = [
+                        ynab.parse_costco_receipt(proof) if "costco" in r.merchant.lower() else r
+                        for r in receipts
+                    ]
                 elif html:
                     receipts = [ynab.parse_body(html)]
                     proof = None
@@ -245,7 +249,12 @@ def _process_message(msg: Message) -> list[str]:
                         proof = config.INBOX_DIR / f"{stamp}-{slug}-{i}{ext}"
                         proof.write_bytes(data)
                         try:
-                            for receipt in ynab.parse_image_multi(proof):
+                            parsed = ynab.parse_image_multi(proof)
+                            parsed = [
+                                ynab.parse_costco_receipt(proof) if "costco" in r.merchant.lower() else r
+                                for r in parsed
+                            ]
+                            for receipt in parsed:
                                 msg_text = ynab.enter_receipt(receipt, date_override=date_override)
                                 results.append(msg_text)
                                 if msg_text.startswith("enter_receipt: no YNAB transaction found"):
