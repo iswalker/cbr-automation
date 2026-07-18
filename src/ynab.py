@@ -203,6 +203,8 @@ _UUID_RE = __import__("re").compile(
 # Suffixes to strip from item names (case-insensitive, stripped before storing).
 _NAME_STRIP_SUFFIXES = [
     " by CellCore Biosciences",
+    " by Allergy Research Group",
+    " 4 oz",
 ]
 
 def _clean_item_name(name: str) -> str:
