@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -284,7 +285,8 @@ def _fuzzy_pick(query: str, items: list[dict], threshold: int) -> dict | None:
     # Prioritize accounts whose name contains the first word of the routing hint.
     first_word = query.split()[0] if query.strip() else ""
     if first_word:
-        focused = [x for x in items if first_word.lower() in x["name"].lower()]
+        pattern = re.compile(r'\b' + re.escape(first_word) + r'\b', re.IGNORECASE)
+        focused = [x for x in items if pattern.search(x["name"])]
         if focused:
             hit = process.extractOne(query, [x["name"] for x in focused], scorer=fuzz.WRatio)
             if hit and hit[1] >= threshold:
