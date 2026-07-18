@@ -420,9 +420,11 @@ def enrich(limit: int | None = None, dry_run: bool = False) -> list[str]:
                         update["payee_name"] = txn["payee_name"]
 
                     if len(items) == 1 and not rewards:
+                        # Single item, no discount — memo only (no subtransactions needed).
                         update["memo"] = items[0]["name"]
                     else:
                         update["subtransactions"] = _build_subtransactions(items, rewards, total_millis)
+                        update.pop("memo", None)
 
                     if not dry_run:
                         _ynab._api(
