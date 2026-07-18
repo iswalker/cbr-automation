@@ -95,7 +95,7 @@ def _apply_costco_rules(raw_lines: list[dict]) -> tuple[list[dict], float, float
         t = line.get("t")
         if t == "item":
             items.append({
-                "name": str(line.get("name", "")).strip(),
+                "name": _clean_item_name(str(line.get("name", "")).strip()),
                 "quantity": pending_qty or 1,
                 "amount": round(float(line.get("amount", 0)), 2),
             })
@@ -199,6 +199,17 @@ class YnabReceipt:
 _UUID_RE = __import__("re").compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", __import__("re").IGNORECASE
 )
+
+# Suffixes to strip from item names (case-insensitive, stripped before storing).
+_NAME_STRIP_SUFFIXES = [
+    " by CellCore Biosciences",
+]
+
+def _clean_item_name(name: str) -> str:
+    for suffix in _NAME_STRIP_SUFFIXES:
+        if name.lower().endswith(suffix.lower()):
+            name = name[: -len(suffix)].rstrip()
+    return name
 
 
 def _budget_id() -> str:
@@ -309,7 +320,7 @@ def _parse_ynab_content(content: list[dict]) -> YnabReceipt:
     for x in raw_items:
         if isinstance(x, dict):
             line_items.append({
-                "name": str(x.get("name", "")).strip(),
+                "name": _clean_item_name(str(x.get("name", "")).strip()),
                 "quantity": max(1, int(x.get("quantity") or 1)),
                 "amount": max(0.0, round(float(x.get("amount") or 0), 2)),
             })
@@ -377,7 +388,7 @@ def parse_image_multi(path: Path) -> list[YnabReceipt]:
         for x in raw_items:
             if isinstance(x, dict):
                 line_items.append({
-                    "name": str(x.get("name", "")).strip(),
+                    "name": _clean_item_name(str(x.get("name", "")).strip()),
                     "quantity": max(1, int(x.get("quantity") or 1)),
                     "amount": max(0.0, round(float(x.get("amount") or 0), 2)),
                 })
