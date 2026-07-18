@@ -49,7 +49,8 @@ This is an Amazon order details page. Return ONLY a JSON object:
     {"items": [{"name": "short name", "price": 13.99}]},
     {"items": [{"name": "short name", "price": 31.99}, {"name": "short name", "price": 29.99}]}
   ],
-  "rewards_discount": 0.77
+  "rewards_discount": 0.77,
+  "shipping": 2.99
 }
 Rules:
 - Group items by shipping section ("Arriving [date]", "Delivered", etc.). Each distinct
@@ -67,6 +68,8 @@ Rules:
   amount like "-$0.77" in the Order Summary section). Do NOT count future cashback, credit card
   rewards earned, "Earns X% back" text, or Subscribe & Save discounts — only an explicit
   "Rewards Points" deduction in the order total. Set to null if no such deduction appears.
+- shipping: the shipping/delivery charge from the Order Summary (e.g. "Shipping & handling: $2.99").
+  Set to null if shipping is free or not shown.
 """
 
 
@@ -167,6 +170,10 @@ def _extract_order_details(page: Page, order_url: str, verbose: bool = False) ->
                            || bodyText.match(/-\\$([\\d.]+)[^\\n]*Rewards/i);
                 if (rm) lines.push('ORDER SUMMARY: Rewards Points -$' + rm[1]);
 
+                // Shipping & handling charge from Order Summary
+                const sm = bodyText.match(/Shipping(?:\\s*&\\s*handling)?:?\\s*\\$([\\d.]+)/i);
+                if (sm) lines.push('ORDER SUMMARY: Shipping & handling $' + sm[1]);
+
                 // Walk all visible text, inserting section markers at "Arriving"/"Delivered" headers
                 const walker = document.createTreeWalker(
                     document.body, NodeFilter.SHOW_TEXT,
@@ -223,12 +230,12 @@ def _extract_order_details(page: Page, order_url: str, verbose: bool = False) ->
     obj = json.loads(raw[start:end + 1])
     # Normalise legacy flat-items format to clusters.
     if "items" in obj and "clusters" not in obj:
-        obj = {"clusters": [{"items": obj["items"]}], "rewards_discount": obj.get("rewards_discount")}
+        obj = {"clusters": [{"items": obj["items"]}], "rewards_discount": obj.get("rewards_discount"), "shipping": obj.get("shipping")}
     return obj
 
 
-def _match_cluster(clusters: list[dict], rewards: float, target_millis: int) -> tuple[list[dict], float]:
-    """Return (items, rewards_used) whose prices sum to target_millis.
+def _match_cluster(clusters: list[dict], rewards: float, shipping: float, target_millis: int) -> tuple[list[dict], float, float]:
+    """Return (items, rewards_used, shipping_used) whose prices sum to target_millis.
 
     Search order (stops at first match):
       1. Each cluster individually (fast path — covers simple single-shipment orders)
@@ -237,7 +244,7 @@ def _match_cluster(clusters: list[dict], rewards: float, target_millis: int) -> 
          Amazon's delivery groupings differ from the actual charge groupings)
       4. Fall back: return all items as best guess
     """
-    from itertools import combinations
+    from itertools import combinations, product as iproduct
 
     _TOL = 2  # allow ±$0.002 rounding drift
 
@@ -245,14 +252,19 @@ def _match_cluster(clusters: list[dict], rewards: float, target_millis: int) -> 
         return -int(round(sum(i["price"] for i in items) * 1000))
 
     rewards_millis = int(round(rewards * 1000)) if rewards else 0
+    shipping_millis = -int(round(shipping * 1000)) if shipping else 0
     all_items = [item for c in clusters for item in (c.get("items") or [])]
 
-    def _try(items: list[dict]) -> tuple[list[dict], float] | None:
+    def _try(items: list[dict]) -> tuple[list[dict], float, float] | None:
         base = _sum_millis(items)
-        for use_rewards in (False, True):
-            total = base + (rewards_millis if use_rewards else 0)
+        for use_rewards, use_shipping in iproduct((False, True), (False, True)):
+            if use_rewards and not rewards_millis:
+                continue
+            if use_shipping and not shipping_millis:
+                continue
+            total = base + (rewards_millis if use_rewards else 0) + (shipping_millis if use_shipping else 0)
             if abs(total - target_millis) <= _TOL:
-                return items, (rewards if use_rewards else 0.0)
+                return items, (rewards if use_rewards else 0.0), (shipping if use_shipping else 0.0)
         return None
 
     # 1. Per-cluster match
@@ -275,11 +287,11 @@ def _match_cluster(clusters: list[dict], rewards: float, target_millis: int) -> 
             if result:
                 return result
 
-    # 4. No match — return everything without rewards as best guess.
-    return all_items, 0.0
+    # 4. No match — return everything without rewards/shipping as best guess.
+    return all_items, 0.0, 0.0
 
 
-def _build_subtransactions(items: list[dict], rewards: float, total_millis: int) -> list[dict]:
+def _build_subtransactions(items: list[dict], rewards: float, shipping: float, total_millis: int) -> list[dict]:
     """Build YNAB subtransactions list; last outflow item absorbs rounding remainder."""
     rewards_memo = config.env("AMAZON_REWARDS_MEMO", "Rewards Points")
     subs = []
@@ -288,6 +300,10 @@ def _build_subtransactions(items: list[dict], rewards: float, total_millis: int)
         amt = -int(round(item["price"] * 1000))
         subs.append({"amount": amt, "memo": item["name"]})
         allocated += amt
+    if shipping:
+        shipping_millis = -int(round(shipping * 1000))  # outflow = negative
+        subs.append({"amount": shipping_millis, "memo": "Shipping"})
+        allocated += shipping_millis
     if rewards:
         rewards_millis = int(round(rewards * 1000))  # inflow = positive
         subs.append({"amount": rewards_millis, "memo": rewards_memo})
@@ -403,8 +419,9 @@ def enrich(limit: int | None = None, dry_run: bool = False) -> list[str]:
                         results.append(f"${amount_dollars:.2f}: Claude returned no items")
                         continue
 
+                    shipping_total = abs(float(details.get("shipping") or 0))
                     total_millis = txn["amount"]
-                    items, rewards = _match_cluster(clusters, rewards_total, total_millis)
+                    items, rewards, shipping = _match_cluster(clusters, rewards_total, shipping_total, total_millis)
 
                     update: dict = {
                         "account_id": txn["account_id"],
@@ -419,11 +436,11 @@ def enrich(limit: int | None = None, dry_run: bool = False) -> list[str]:
                     elif txn.get("payee_name"):
                         update["payee_name"] = txn["payee_name"]
 
-                    if len(items) == 1 and not rewards:
-                        # Single item, no discount — memo only (no subtransactions needed).
+                    if len(items) == 1 and not rewards and not shipping:
+                        # Single item, no surcharges — memo only (no subtransactions needed).
                         update["memo"] = items[0]["name"]
                     else:
-                        update["subtransactions"] = _build_subtransactions(items, rewards, total_millis)
+                        update["subtransactions"] = _build_subtransactions(items, rewards, shipping, total_millis)
                         update.pop("memo", None)
 
                     if not dry_run:
@@ -434,6 +451,8 @@ def enrich(limit: int | None = None, dry_run: bool = False) -> list[str]:
                         )
 
                     item_summary = " | ".join(i["name"] for i in items)
+                    if shipping:
+                        item_summary += f" | +${shipping:.2f} Shipping"
                     if rewards:
                         item_summary += f" | -${rewards:.2f} Rewards"
                     tag = " [dry-run]" if dry_run else ""
