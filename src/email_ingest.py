@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import email
 import imaplib
+import json
+import os
 import re
 from datetime import datetime
 from email.header import decode_header, make_header
@@ -22,6 +24,46 @@ from . import config, pipeline, queue_store
 from .parse_receipt import parse_image, parse_text
 
 IMAGE_MIME_PREFIX = "image/"
+
+# "enter_receipt"/"route" emails that can't yet be matched to a YNAB transaction (e.g.
+# the bank hasn't posted the charge) are left unread so fetch() retries them next run.
+# Cap how many times that happens so one stuck receipt can't retry forever (once per
+# scheduled run, indefinitely) and flood NOTIFY_EMAIL — after the cap it is reported
+# once via the normal troubles email and archived instead of retried again.
+MAX_ENTER_RECEIPT_RETRIES = int(os.environ.get("ENTER_RECEIPT_MAX_RETRIES", "5"))
+_RETRY_STATE_PATH = config.DATA_DIR / "enter_receipt_retries.json"
+
+
+def _load_retry_state() -> dict:
+    try:
+        return json.loads(_RETRY_STATE_PATH.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def _save_retry_state(state: dict) -> None:
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _RETRY_STATE_PATH.write_text(json.dumps(state), encoding="utf-8")
+
+
+def _bump_retry_count(message_id: str) -> int:
+    """Record another failed match attempt for this message and return the new count."""
+    if not message_id:
+        return 1
+    state = _load_retry_state()
+    count = state.get(message_id, 0) + 1
+    state[message_id] = count
+    _save_retry_state(state)
+    return count
+
+
+def _clear_retry_count(message_id: str) -> None:
+    if not message_id:
+        return
+    state = _load_retry_state()
+    if message_id in state:
+        del state[message_id]
+        _save_retry_state(state)
 
 # Subjects matching any of these patterns are silently archived and skipped.
 _IGNORE_SUBJECT_RES = [
@@ -281,9 +323,18 @@ def _process_message(msg: Message) -> list[str]:
                         not_found.append(result)
                 else:
                     return [f"directive found but no receipt content from {sender!r}"]
-                # Raise so fetch() leaves the email unread for retry next run.
+                # Raise so fetch() leaves the email unread for retry next run — but only up
+                # to MAX_ENTER_RECEIPT_RETRIES times, so a receipt that can never match (bad
+                # amount/date, or the bank never posts it) doesn't retry every run forever.
                 if not_found:
-                    raise RuntimeError(not_found[0])
+                    attempts = _bump_retry_count(message_id)
+                    if attempts < MAX_ENTER_RECEIPT_RETRIES:
+                        raise RuntimeError(not_found[0])
+                    _clear_retry_count(message_id)
+                    results.append(f"{not_found[0]} — giving up after {attempts} attempts")
+                    results.append(archive_message(message_id))
+                    return results
+                _clear_retry_count(message_id)
                 results.append(archive_message(message_id))
                 return results
         except Exception as exc:  # noqa: BLE001
